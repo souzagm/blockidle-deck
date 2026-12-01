@@ -1,0 +1,1517 @@
+use rusqlite::{params, Connection};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tiny_http::{Header, Method, Response, Server};
+
+const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
+const ITEM_NAMES_SEED: &str = include_str!("../assets/item_names_seed.json");
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+struct RunMeta {
+    andar: Option<i64>,
+    is_kuudra: i64,
+    weapons_by_nick: HashMap<String, String>,
+}
+
+struct ProcessorState {
+    active_runs: HashMap<String, RunMeta>,
+    acct_to_pid: HashMap<String, String>,
+    weapon_by_pid: HashMap<String, String>,
+    last_pid: Option<String>,
+    prev_stock_by_pid: HashMap<String, HashMap<String, f64>>,
+    last_maint_by_pid: HashMap<String, i64>,
+    names_cache: HashMap<String, String>,
+    tg_cfg: Arc<Mutex<crate::telegram::TelegramConfig>>,
+}
+
+fn is_high_gem(id: &str) -> bool {
+    let l = id.to_lowercase();
+    l.contains("flawless") || l.contains("perfect") || l.contains("impecavel") || l.contains("perfeita")
+}
+
+fn is_equipment_or_rare(id: &str) -> bool {
+    let l = id.to_lowercase();
+    if l.starts_with("ench_") || l == "string" || l == "coal" || l == "bone" || l == "rotten_flesh" {
+        return false;
+    }
+    const EXACT_TOKENS: &[&str] = &[
+        "espada", "sword", "arco", "bow", "cajado", "staff", "wand", "armadura",
+        "elmo", "helmet", "capacete", "peitoral", "chestplate", "calca", "calcas", "leggings",
+        "bota", "botas", "boots", "talisma", "anel", "ring", "colar", "necklace", "luva", "luvas",
+        "glove", "gloves", "cinto", "belt", "capa", "cloak", "broca", "drill", "picareta",
+        "pickaxe", "machado", "enxada", "pet", "crimson", "terror", "aurora", "fervor",
+        "hollow", "necron", "storm", "goldor", "maxor", "hyperion", "terminator",
+        "scroll", "nucleo", "handle", "livro", "runa"
+    ];
+    l.split('_').any(|tok| EXACT_TOKENS.contains(&tok))
+}
+
+pub fn start_embedded_server(
+    data_dir: PathBuf,
+    port: u16,
+    tg_cfg: Arc<Mutex<crate::telegram::TelegramConfig>>,
+) {
+    // Se já houver um servidor respondendo na porta 8765, reaproveita sem conflito
+    if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        return;
+    }
+
+    thread::spawn(move || {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let db_path = data_dir.join("blockidle.sqlite");
+        let conn = match Connection::open(&db_path) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        init_db(&conn);
+
+        let names_cache = load_names_map(&conn);
+        let mut proc_state = ProcessorState {
+            active_runs: HashMap::new(),
+            acct_to_pid: HashMap::new(),
+            weapon_by_pid: HashMap::new(),
+            last_pid: None,
+            prev_stock_by_pid: HashMap::new(),
+            last_maint_by_pid: HashMap::new(),
+            names_cache,
+            tg_cfg,
+        };
+
+        if let Ok(mut st) = conn.prepare("SELECT player_id, name FROM players") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for r in rows.flatten() {
+                    proc_state.acct_to_pid.insert(r.1, r.0);
+                }
+            }
+        }
+
+        let shared = Arc::new(Mutex::new((conn, proc_state)));
+        let addr = format!("127.0.0.1:{}", port);
+        let server = match Server::http(&addr) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+
+        for mut req in server.incoming_requests() {
+            let method = req.method().clone();
+            let raw_url = req.url().to_string();
+            let parsed = url::Url::parse(&format!("http://127.0.0.1{}", raw_url))
+                .unwrap_or_else(|_| url::Url::parse("http://127.0.0.1/").unwrap());
+            let path = parsed.path().to_string();
+            let query: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+
+            if method == Method::Options {
+                let _ = req.respond(cors_empty(204));
+                continue;
+            }
+
+            if method == Method::Get && (path == "/" || path == "/index.html") {
+                let hdr = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
+                let _ = req.respond(Response::from_string(DASHBOARD_HTML).with_header(hdr));
+                continue;
+            }
+
+            if method == Method::Get && path == "/api/health" {
+                let body = json!({ "ok": true, "engine": "rust-native", "now": now_ms() });
+                let _ = req.respond(json_resp(200, &body));
+                continue;
+            }
+
+            if method == Method::Post && path == "/ingest" {
+                let mut buf = String::new();
+                let _ = req.as_reader().read_to_string(&mut buf);
+                if let Ok(mut body) = serde_json::from_str::<Value>(&buf) {
+                    let top_acct = body
+                        .get("accountName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if let Ok(mut guard) = shared.lock() {
+                        let (ref conn, ref mut st) = *guard;
+                        if let Some(arr) = body.get_mut("packets").and_then(|v| v.as_array_mut()) {
+                            for item in arr.iter_mut() {
+                                if !top_acct.is_empty() {
+                                    if let Some(obj) = item.as_object_mut() {
+                                        obj.entry("accountName").or_insert_with(|| Value::String(top_acct.clone()));
+                                    }
+                                }
+                                ingest_packet(conn, st, item);
+                            }
+                        } else {
+                            ingest_packet(conn, st, &body);
+                        }
+                    }
+                    let _ = req.respond(json_resp(200, &json!({ "ok": true })));
+                } else {
+                    let _ = req.respond(json_resp(400, &json!({ "ok": false })));
+                }
+                continue;
+            }
+
+            let resp_val = if let Ok(guard) = shared.lock() {
+                let (ref conn, _) = *guard;
+                match (method, path.as_str()) {
+                    (Method::Get, "/api/players") => Some(handle_players(conn)),
+                    (Method::Get, "/api/summary") => Some(handle_summary(conn)),
+                    (Method::Get, "/api/metrics/current") => Some(handle_current(conn, &query)),
+                    (Method::Get, "/api/metrics/inventory") => Some(handle_inventory(conn, &query)),
+                    (Method::Get, "/api/metrics/farm") => Some(handle_farm(conn, &query)),
+                    (Method::Get, "/api/metrics/dungeons") => Some(handle_dungeons(conn, &query)),
+                    (Method::Get, "/api/metrics/combat") => Some(handle_combat(conn, &query)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some(val) = resp_val {
+                let _ = req.respond(json_resp(200, &val));
+            } else {
+                let _ = req.respond(json_resp(404, &json!({ "error": "Not found" })));
+            }
+        }
+    });
+}
+
+fn cors_empty(code: u16) -> Response<std::io::Empty> {
+    Response::empty(code)
+        .with_header(Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap())
+        .with_header(Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, POST, OPTIONS"[..]).unwrap())
+        .with_header(Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type"[..]).unwrap())
+}
+
+fn json_resp(code: u16, val: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
+    let s = serde_json::to_vec(val).unwrap_or_default();
+    Response::from_data(s)
+        .with_status_code(code)
+        .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap())
+        .with_header(Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap())
+}
+
+fn init_db(conn: &Connection) {
+    let _ = conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA busy_timeout = 10000;
+         CREATE TABLE IF NOT EXISTS raw_packets (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           captured_at INTEGER NOT NULL,
+           transport TEXT NOT NULL,
+           method TEXT, url TEXT, status INTEGER, format TEXT, event_name TEXT, top_keys TEXT,
+           payload_size INTEGER NOT NULL, payload_json TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS state_snapshots (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           player_id TEXT,
+           captured_at INTEGER NOT NULL,
+           source_url TEXT, area TEXT, camada TEXT, bosque TEXT,
+           ouro REAL, banco_saldo REAL, magic_find REAL, velocidade REAL,
+           estado_json TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_state_snapshots_captured_at ON state_snapshots(captured_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_state_snapshots_player_at ON state_snapshots(player_id, captured_at DESC);
+         CREATE TABLE IF NOT EXISTS farm_events (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           player_id TEXT,
+           recorded_at INTEGER NOT NULL,
+           area TEXT, event_type TEXT NOT NULL, item_id TEXT NOT NULL, qty REAL NOT NULL, xp REAL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS bazar_prices (
+           item_id TEXT PRIMARY KEY,
+           compra REAL, venda REAL, volume REAL, updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS item_names (
+           item_id TEXT PRIMARY KEY,
+           name_pt TEXT NOT NULL, updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS combat_hits (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           player_id TEXT,
+           recorded_at INTEGER NOT NULL,
+           area TEXT, weapon_id TEXT, dano REAL NOT NULL,
+           critico INTEGER NOT NULL DEFAULT 0, is_magic INTEGER NOT NULL DEFAULT 0, is_bow INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS dungeon_runs (
+           corrida_id TEXT PRIMARY KEY,
+           player_id TEXT,
+           finished_at INTEGER NOT NULL,
+           andar INTEGER, is_kuudra INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1,
+           nota TEXT, tempo_ms INTEGER, mortes INTEGER DEFAULT 0, xp REAL DEFAULT 0, ouro REAL DEFAULT 0,
+           itens_json TEXT, jogadores_json TEXT
+         );
+         CREATE TABLE IF NOT EXISTS players (
+           player_id TEXT PRIMARY KEY,
+           name TEXT NOT NULL,
+           updated_at INTEGER NOT NULL
+         );",
+    );
+
+    for tbl in ["state_snapshots", "farm_events", "combat_hits", "dungeon_runs"] {
+        let _ = conn.execute(&format!("ALTER TABLE {} ADD COLUMN player_id TEXT", tbl), []);
+    }
+
+    let cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM item_names", [], |r| r.get(0))
+        .unwrap_or(0);
+    if cnt == 0 {
+        if let Ok(seed) = serde_json::from_str::<Vec<Value>>(ITEM_NAMES_SEED) {
+            let ts = now_ms();
+            let _ = conn.execute("BEGIN", []);
+            for it in seed {
+                if let (Some(id), Some(nm)) = (it.get("item_id").and_then(|v| v.as_str()), it.get("name_pt").and_then(|v| v.as_str())) {
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO item_names (item_id, name_pt, updated_at) VALUES (?1, ?2, ?3)",
+                        params![id, nm, ts],
+                    );
+                }
+            }
+            let _ = conn.execute("COMMIT", []);
+        }
+    }
+}
+
+fn load_names_map(conn: &Connection) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Ok(mut st) = conn.prepare("SELECT item_id, name_pt FROM item_names") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for (k, v) in rows.flatten() {
+                map.insert(k, v);
+            }
+        }
+    }
+    map
+}
+
+fn fmt_item_name(id: &str, map: &HashMap<String, String>) -> String {
+    if id.is_empty() {
+        return "—".to_string();
+    }
+    if let Some(n) = map.get(id) {
+        return n.clone();
+    }
+    id.replace('_', " ")
+}
+
+fn ingest_packet(conn: &Connection, st: &mut ProcessorState, pkt: &Value) {
+    let captured_at = pkt.get("capturedAt").and_then(|v| v.as_i64()).unwrap_or_else(now_ms);
+    let url = pkt.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let transport = pkt.get("transport").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let acct_name = pkt.get("accountName").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let data = match pkt.get("data") {
+        Some(d) if d.is_object() => d,
+        _ => return,
+    };
+
+    let mut pid = if !acct_name.is_empty() {
+        st.acct_to_pid.get(acct_name).cloned()
+    } else {
+        None
+    };
+
+    if let Some(estado) = data.get("estado").filter(|e| e.is_object()) {
+        let eid = estado.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+        if let Some(ref p) = eid {
+            st.last_pid = Some(p.clone());
+            pid = Some(p.clone());
+            if let Some(esp) = estado.get("espada").and_then(|v| v.as_str()) {
+                st.weapon_by_pid.insert(p.clone(), esp.to_string());
+            }
+            let disp = if !acct_name.is_empty() {
+                st.acct_to_pid.insert(acct_name.to_string(), p.clone());
+                acct_name.to_string()
+            } else {
+                format!("Conta {}", &p[..p.len().min(6)])
+            };
+            let _ = conn.execute(
+                "INSERT INTO players (player_id, name, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(player_id) DO UPDATE SET
+                   name = CASE WHEN excluded.name NOT LIKE 'Conta %' THEN excluded.name ELSE players.name END,
+                   updated_at = excluded.updated_at",
+                params![p, disp, captured_at],
+            );
+        }
+
+        let area = estado.get("area").and_then(|v| v.as_str());
+        let camada = estado.get("camada").and_then(|v| v.as_str());
+        let bosque = estado.get("bosque").and_then(|v| v.as_str());
+        let ouro = estado.get("ouro").and_then(|v| v.as_f64());
+        let banco = estado.get("banco").and_then(|b| b.get("saldo")).and_then(|v| v.as_f64());
+        let mf = estado.get("magicFind").and_then(|v| v.as_f64());
+        let vel = estado.get("velocidade").and_then(|v| v.as_f64());
+        let est_str = serde_json::to_string(estado).unwrap_or_default();
+
+        let _ = conn.execute(
+            "INSERT INTO state_snapshots (player_id, captured_at, source_url, area, camada, bosque, ouro, banco_saldo, magic_find, velocidade, estado_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![eid, captured_at, url, area, camada, bosque, ouro, banco, mf, vel, est_str],
+        );
+
+        // Alertas Telegram passivos (Equipamentos, Gemas Impecáveis/Perfeitas e Manutenção)
+        if let Some(ref p) = eid {
+            let disp_name = if !acct_name.is_empty() { acct_name.to_string() } else { p.clone() };
+            let mut cur_stock: HashMap<String, f64> = HashMap::new();
+            if let Some(inv) = estado.get("inventario").and_then(|v| v.as_object()) {
+                for (k, v) in inv {
+                    if let Some(n) = v.as_f64().filter(|&x| x > 0.0) {
+                        *cur_stock.entry(k.clone()).or_insert(0.0) += n;
+                    }
+                }
+            }
+            if let Some(gd) = estado.get("guardado").and_then(|v| v.as_object()) {
+                for bag in gd.values() {
+                    if let Some(obj) = bag.as_object() {
+                        for (k, v) in obj {
+                            if let Some(n) = v.as_f64().filter(|&x| x > 0.0) {
+                                *cur_stock.entry(k.clone()).or_insert(0.0) += n;
+                            }
+                        }
+                    }
+                }
+            }
+            // Inclui slots equipados e guarda-roupa para que trocar de set nunca dispare falso drop!
+            for equip_key in ["espada", "arco", "picareta", "machado", "enxada", "vara", "broca", "cajado"] {
+                if let Some(id) = estado.get(equip_key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    *cur_stock.entry(id.to_string()).or_insert(0.0) += 1.0;
+                }
+            }
+            for map_key in ["armadura", "guardaEspada", "guardaRoupa", "equipamento"] {
+                if let Some(obj) = estado.get(map_key).and_then(|v| v.as_object()) {
+                    for val in obj.values() {
+                        if let Some(id) = val.as_str().filter(|s| !s.is_empty()) {
+                            *cur_stock.entry(id.to_string()).or_insert(0.0) += 1.0;
+                        } else if let Some(sub) = val.as_object() {
+                            for sv in sub.values() {
+                                if let Some(id) = sv.as_str().filter(|s| !s.is_empty()) {
+                                    *cur_stock.entry(id.to_string()).or_insert(0.0) += 1.0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(prev) = st.prev_stock_by_pid.get(p) {
+                let (want_drops, want_gems, want_maint) = st
+                    .tg_cfg
+                    .lock()
+                    .map(|g| (g.enabled && g.alert_drops, g.enabled && g.alert_gems, g.enabled && g.alert_maint))
+                    .unwrap_or((false, false, false));
+
+                if want_drops || want_gems {
+                    for (item_id, &qty) in &cur_stock {
+                        let old_qty = prev.get(item_id).copied().unwrap_or(0.0);
+                        let diff = qty - old_qty;
+                        if diff >= 1.0 {
+                            let pt = fmt_item_name(item_id, &st.names_cache);
+                            if want_gems && is_high_gem(item_id) {
+                                crate::telegram::send_alert_async(
+                                    &st.tg_cfg,
+                                    format!("💎 GEMA RARA!\nConta: {}\nItem: +{} {} (Total: {})", disp_name, diff as i64, pt, qty as i64),
+                                );
+                            } else if want_drops && is_equipment_or_rare(item_id) {
+                                crate::telegram::send_alert_async(
+                                    &st.tg_cfg,
+                                    format!("🗡️ EQUIPAMENTO / DROP RARO!\nConta: {}\nItem: +{} {} (Área: {})", disp_name, diff as i64, pt, area.unwrap_or("?")),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if want_maint {
+                    let last_m = st.last_maint_by_pid.get(p).copied().unwrap_or(0);
+                    if captured_at - last_m > 30 * 60_000 {
+                        let fuel = estado.get("combustivelBroca").and_then(|v| v.as_f64())
+                            .or_else(|| estado.get("brocaFuel").and_then(|v| v.as_f64()));
+                        if let Some(f) = fuel {
+                            if f > 0.0 && f < 1500.0 {
+                                st.last_maint_by_pid.insert(p.clone(), captured_at);
+                                crate::telegram::send_alert_async(
+                                    &st.tg_cfg,
+                                    format!("⛽ Combustível da Broca baixo!\nConta: {}\nRestante: {:.0}", disp_name, f),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            st.prev_stock_by_pid.insert(p.clone(), cur_stock);
+        }
+    }
+
+    if url.contains("/api/bazar") {
+        if let Some(resumo) = data.get("resumo").and_then(|v| v.as_object()) {
+            for (item_id, info) in resumo {
+                let compra = info.get("compra").and_then(|v| v.as_f64());
+                let venda = info.get("venda").and_then(|v| v.as_f64());
+                let volume = info.get("volume").and_then(|v| v.as_f64());
+                let _ = conn.execute(
+                    "INSERT INTO bazar_prices (item_id, compra, venda, volume, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(item_id) DO UPDATE SET compra=excluded.compra, venda=excluded.venda, volume=excluded.volume, updated_at=excluded.updated_at",
+                    params![item_id, compra, venda, volume, captured_at],
+                );
+            }
+        }
+    }
+
+    if transport == "sse" || url.contains("/api/eventos") {
+        let eff_pid = pid.or_else(|| st.last_pid.clone());
+        process_sse(conn, st, data, captured_at, eff_pid.as_deref());
+    }
+}
+
+fn process_sse(conn: &Connection, st: &mut ProcessorState, data: &Value, captured_at: i64, pid: Option<&str>) {
+    let t = data.get("t").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let ts = data.get("em").and_then(|v| v.as_i64()).unwrap_or(captured_at);
+    let area = data.get("area").and_then(|v| v.as_str());
+    let xp = data.get("xp").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+    if t == "golpe" {
+        if let Some(dano) = data.get("dano").and_then(|v| v.as_f64()).filter(|&d| d > 0.0) {
+            let wep = pid
+                .and_then(|p| st.weapon_by_pid.get(p).cloned())
+                .unwrap_or_else(|| "desconhecida".to_string());
+            let crit = if data.get("critico").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 };
+            let mag = if data.get("magia").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 };
+            let bow = if data.get("arco").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 };
+            let _ = conn.execute(
+                "INSERT INTO combat_hits (player_id, recorded_at, area, weapon_id, dano, critico, is_magic, is_bow)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![pid, ts, area.unwrap_or("desconhecido"), wep, dano, crit, mag, bow],
+            );
+        }
+        return;
+    }
+
+    if t == "cataFoto" {
+        if let (Some(cid), Some(foto)) = (data.get("corrida").and_then(|v| v.as_str()), data.get("foto")) {
+            let andar = foto.get("andar").and_then(|v| v.as_i64());
+            let mut map = HashMap::new();
+            if let Some(arr) = foto.get("jog").and_then(|v| v.as_array()) {
+                for j in arr {
+                    if let Some(nick) = j.get("nick").and_then(|v| v.as_str()) {
+                        if let Some(w) = j.get("espada").or_else(|| j.get("mao")).and_then(|v| v.as_str()) {
+                            map.insert(nick.to_string(), w.to_string());
+                        }
+                    }
+                }
+            }
+            st.active_runs.insert(
+                cid.to_string(),
+                RunMeta {
+                    andar,
+                    is_kuudra: if andar.unwrap_or(0) >= 11 { 1 } else { 0 },
+                    weapons_by_nick: map,
+                },
+            );
+        }
+        return;
+    }
+
+    if t == "cataFim" {
+        if let (Some(cid), Some(fim)) = (data.get("corrida").and_then(|v| v.as_str()), data.get("fim")) {
+            let meta = st.active_runs.get(cid);
+            let andar = meta.and_then(|m| m.andar);
+            let is_k = meta.map(|m| m.is_kuudra).unwrap_or(0);
+            let ok = if fim.get("ok").and_then(|v| v.as_bool()) == Some(false) { 0 } else { 1 };
+            let nota = fim.get("nota").and_then(|v| v.as_str());
+            let tempo = fim.get("tempo").and_then(|v| v.as_i64());
+            let mortes = fim.get("mortes").and_then(|v| v.as_i64()).unwrap_or(0);
+            let jogs_str = fim.get("jogadores").map(|j| j.to_string());
+            let _ = conn.execute(
+                "INSERT INTO dungeon_runs (corrida_id, player_id, finished_at, andar, is_kuudra, ok, nota, tempo_ms, mortes, xp, ouro, itens_json, jogadores_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, NULL, ?10)
+                 ON CONFLICT(corrida_id) DO UPDATE SET
+                   player_id=COALESCE(excluded.player_id, dungeon_runs.player_id),
+                   andar=COALESCE(excluded.andar, dungeon_runs.andar),
+                   is_kuudra=CASE WHEN excluded.is_kuudra=1 THEN 1 ELSE dungeon_runs.is_kuudra END,
+                   ok=COALESCE(excluded.ok, dungeon_runs.ok),
+                   nota=COALESCE(excluded.nota, dungeon_runs.nota),
+                   tempo_ms=COALESCE(excluded.tempo_ms, dungeon_runs.tempo_ms),
+                   mortes=COALESCE(excluded.mortes, dungeon_runs.mortes),
+                   jogadores_json=COALESCE(excluded.jogadores_json, dungeon_runs.jogadores_json)",
+                params![cid, pid, ts, andar, is_k, ok, nota, tempo, mortes, jogs_str],
+            );
+        }
+        return;
+    }
+
+    if t == "cataPremio" {
+        if let Some(cid) = data.get("corrida").and_then(|v| v.as_str()) {
+            let meta = st.active_runs.get(cid);
+            let andar = data.get("andar").and_then(|v| v.as_i64()).or_else(|| meta.and_then(|m| m.andar));
+            let is_k = if data.get("kuudra").and_then(|v| v.as_bool()).unwrap_or(false) || andar.unwrap_or(0) >= 11 { 1 } else { 0 };
+            let ok = if data.get("ok").and_then(|v| v.as_bool()) == Some(false) { 0 } else { 1 };
+            let nota = data.get("nota").and_then(|v| v.as_str());
+            let rxp = data.get("xp").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let rouro = data.get("ouro").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let mut merged = Map::new();
+            if let Some(it) = data.get("itens").and_then(|v| v.as_object()) {
+                for (k, v) in it {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(cor) = data.get("correio").and_then(|v| v.as_object()) {
+                for (k, v) in cor {
+                    if let Some(n) = v.as_f64().filter(|&x| x > 0.0) {
+                        let prev = merged.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        merged.insert(k.clone(), json!(prev + n));
+                    }
+                }
+            }
+            let itens_str = Value::Object(merged.clone()).to_string();
+            let _ = conn.execute(
+                "INSERT INTO dungeon_runs (corrida_id, player_id, finished_at, andar, is_kuudra, ok, nota, tempo_ms, mortes, xp, ouro, itens_json, jogadores_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, NULL)
+                 ON CONFLICT(corrida_id) DO UPDATE SET
+                   player_id=COALESCE(excluded.player_id, dungeon_runs.player_id),
+                   andar=COALESCE(excluded.andar, dungeon_runs.andar),
+                   is_kuudra=CASE WHEN excluded.is_kuudra=1 THEN 1 ELSE dungeon_runs.is_kuudra END,
+                   nota=COALESCE(excluded.nota, dungeon_runs.nota),
+                   xp=CASE WHEN excluded.xp>0 THEN excluded.xp ELSE dungeon_runs.xp END,
+                   ouro=CASE WHEN excluded.ouro>0 THEN excluded.ouro ELSE dungeon_runs.ouro END,
+                   itens_json=COALESCE(excluded.itens_json, dungeon_runs.itens_json)",
+                params![cid, pid, ts, andar, is_k, ok, nota, rxp, rouro, itens_str],
+            );
+
+            // Alerta DG unificado (Kuudra / Catacumbas)
+            let want_dg = st.tg_cfg.lock().map(|g| g.enabled && g.alert_dg).unwrap_or(false);
+            if want_dg {
+                let raw_a = andar.unwrap_or(0);
+                let title = if is_k != 0 {
+                    let ka = if raw_a > 10 { raw_a - 10 } else { raw_a };
+                    let tier = match ka {
+                        1 => " (Básico)",
+                        2 => " (Quente)",
+                        3 => " (Ardente)",
+                        4 => " (Feroz)",
+                        5 => " (Infernal)",
+                        _ => "",
+                    };
+                    format!("Kuudra Andar {}{}", ka, tier)
+                } else {
+                    format!("Catacumbas Andar {}", raw_a)
+                };
+                let ouro_fmt = if rouro >= 1_000_000.0 {
+                    format!("{:.2}M", rouro / 1_000_000.0)
+                } else if rouro >= 1_000.0 {
+                    format!("{:.1}K", rouro / 1_000.0)
+                } else {
+                    format!("{:.0}", rouro)
+                };
+                let st_ic = if ok != 0 { "✅" } else { "❌" };
+                let loot_list: Vec<String> = merged
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        let q = v.as_f64().unwrap_or(0.0);
+                        if q > 0.0 {
+                            Some(format!("{}x {}", q as i64, fmt_item_name(k, &st.names_cache)))
+                        } else {
+                            None
+                        }
+                    })
+                    .take(8)
+                    .collect();
+                let loot_txt = if loot_list.is_empty() { "Sem itens".into() } else { loot_list.join(", ") };
+                crate::telegram::send_alert_async(
+                    &st.tg_cfg,
+                    format!(
+                        "{} Alerta DG — {}\nNota: {} | Ouro: {}\nLoot: {}",
+                        st_ic,
+                        title,
+                        nota.unwrap_or("?"),
+                        ouro_fmt,
+                        loot_txt
+                    ),
+                );
+            }
+        }
+        return;
+    }
+
+    if let Some(item) = data.get("drop").or_else(|| data.get("item")).or_else(|| data.get("peixe")).and_then(|v| v.as_str()) {
+        let qty = data.get("qtd").or_else(|| data.get("n")).and_then(|v| v.as_f64()).unwrap_or(1.0);
+        if qty > 0.0 {
+            let _ = conn.execute(
+                "INSERT INTO farm_events (player_id, recorded_at, area, event_type, item_id, qty, xp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![pid, ts, area, t, item, qty, xp],
+            );
+        }
+    }
+}
+
+fn handle_players(conn: &Connection) -> Value {
+    let mut list = Vec::new();
+    if let Ok(mut st) = conn.prepare(
+        "SELECT p.player_id, p.name, p.updated_at,
+                (SELECT COUNT(*) FROM state_snapshots s WHERE s.player_id = p.player_id) AS sc,
+                (SELECT area FROM state_snapshots s WHERE s.player_id = p.player_id ORDER BY id DESC LIMIT 1)
+         FROM players p ORDER BY sc DESC, p.updated_at DESC",
+    ) {
+        if let Ok(rows) = st.query_map([], |r| {
+            Ok(json!({
+                "player_id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "updated_at": r.get::<_, i64>(2)?,
+                "snap_count": r.get::<_, i64>(3)?,
+                "last_area": r.get::<_, Option<String>>(4)?
+            }))
+        }) {
+            for r in rows.flatten() {
+                list.push(r);
+            }
+        }
+    }
+    json!({ "players": list })
+}
+
+fn handle_summary(conn: &Connection) -> Value {
+    let farm_c: i64 = conn.query_row("SELECT COUNT(*) FROM farm_events", [], |r| r.get(0)).unwrap_or(0);
+    json!({
+        "totalPackets": 0,
+        "farmEventsCount": farm_c,
+        "wikiPagesCount": 0,
+        "sources": []
+    })
+}
+
+fn get_latest_estado(conn: &Connection, player_id: &str) -> Option<(i64, String, Value)> {
+    let res = if !player_id.is_empty() {
+        conn.query_row(
+            "SELECT captured_at, COALESCE(player_id, ''), estado_json FROM state_snapshots WHERE player_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![player_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        )
+    } else {
+        conn.query_row(
+            "SELECT captured_at, COALESCE(player_id, ''), estado_json FROM state_snapshots ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        )
+    };
+    let (cap, pid, s) = res.ok()?;
+    let v: Value = serde_json::from_str(&s).ok()?;
+    let eff_pid = if pid.is_empty() {
+        v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string()
+    } else {
+        pid
+    };
+    Some((cap, eff_pid, v))
+}
+
+fn consolidate_inv(estado: &Value) -> Vec<(String, f64, Map<String, Value>)> {
+    let mut map: HashMap<String, (f64, Map<String, Value>)> = HashMap::new();
+    let mut add = |id: &str, q: f64, loc: &str| {
+        if q <= 0.0 {
+            return;
+        }
+        let e = map.entry(id.to_string()).or_insert_with(|| (0.0, Map::new()));
+        e.0 += q;
+        let prev = e.1.get(loc).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        e.1.insert(loc.to_string(), json!(prev + q));
+    };
+
+    if let Some(inv) = estado.get("inventario").and_then(|v| v.as_object()) {
+        for (k, v) in inv {
+            if let Some(q) = v.as_f64() {
+                add(k, q, "mochila");
+            }
+        }
+    }
+    if let Some(gd) = estado.get("guardado").and_then(|v| v.as_object()) {
+        for (loc, bag) in gd {
+            let norm_loc = if loc.starts_with("bau:") {
+                "Ilha"
+            } else if loc.starts_with("bolsa") {
+                "Mochila"
+            } else if loc.starts_with("guarda") {
+                "Guarda-Roupa"
+            } else if loc.starts_with("fazenda:") {
+                "Fazenda"
+            } else {
+                loc.as_str()
+            };
+            if let Some(obj) = bag.as_object() {
+                for (k, v) in obj {
+                    if let Some(q) = v.as_f64() {
+                        add(k, q, norm_loc);
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<_> = map.into_iter().map(|(id, (tot, locs))| (id, tot, locs)).collect();
+    out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+fn handle_current(conn: &Connection, query: &HashMap<String, String>) -> Value {
+    let req_pid = query.get("playerId").map(|s| s.as_str()).unwrap_or("");
+    let (cap, pid, e) = match get_latest_estado(conn, req_pid) {
+        Some(x) => x,
+        None => return json!({ "available": false }),
+    };
+    let names = load_names_map(conn);
+    let inv_list = consolidate_inv(&e);
+    let inv_map: HashMap<String, f64> = inv_list.iter().map(|(id, tot, _)| (id.clone(), *tot)).collect();
+
+    // Kuudra Keys
+    let ess = *inv_map.get("essencia_carmesim").unwrap_or(&0.0);
+    let dente = *inv_map.get("dente_kuudra").unwrap_or(&0.0);
+    let cata_k = *inv_map.get("chave_catacumbas").unwrap_or(&0.0);
+    let magma_e = *inv_map.get("ench_magma_cream").unwrap_or(&0.0) + (*inv_map.get("magma_cream").unwrap_or(&0.0) / 160.0).floor();
+    let blaze_e = *inv_map.get("ench_blaze_rod").unwrap_or(&0.0) + (*inv_map.get("blaze_rod").unwrap_or(&0.0) / 160.0).floor();
+
+    let recipes: [(i64, &str, &str, Vec<(&str, &str, f64)>); 5] = [
+        (1, "Básico", "chave_kuudra_1", vec![("ench_magma_cream", "Creme de Magma Enc.", 8.0), ("ench_blaze_rod", "Vara de Blaze Enc.", 4.0)]),
+        (2, "Quente", "chave_kuudra_2", vec![("essencia_carmesim", "Essência Carmesim", 60.0), ("dente_kuudra", "Dente do Kuudra", 4.0), ("ench_magma_cream", "Creme de Magma Enc.", 16.0)]),
+        (3, "Ardente", "chave_kuudra_3", vec![("essencia_carmesim", "Essência Carmesim", 150.0), ("dente_kuudra", "Dente do Kuudra", 10.0), ("ench_magma_cream", "Creme de Magma Enc.", 32.0)]),
+        (4, "Feroz", "chave_kuudra_4", vec![("essencia_carmesim", "Essência Carmesim", 320.0), ("dente_kuudra", "Dente do Kuudra", 20.0), ("ench_magma_cream", "Creme de Magma Enc.", 64.0)]),
+        (5, "Infernal", "chave_kuudra_5", vec![("essencia_carmesim", "Essência Carmesim", 640.0), ("dente_kuudra", "Dente do Kuudra", 40.0), ("ench_magma_cream", "Creme de Magma Enc.", 128.0)]),
+    ];
+
+    let stock_lookup = |k: &str| match k {
+        "essencia_carmesim" => ess,
+        "dente_kuudra" => dente,
+        "ench_magma_cream" => magma_e,
+        "ench_blaze_rod" => blaze_e,
+        _ => 0.0,
+    };
+
+    let mut tiers = Vec::new();
+    for (tier, tname, kid, costs) in recipes {
+        let owned = *inv_map.get(kid).unwrap_or(&0.0) as i64;
+        let mut craftable = i64::MAX;
+        let mut min_ratio = f64::MAX;
+        let mut lim: Option<(&str, f64, f64)> = None;
+        for (mkey, mlbl, req) in costs {
+            let have = stock_lookup(mkey);
+            let poss = (have / req).floor() as i64;
+            if poss < craftable {
+                craftable = poss;
+            }
+            let r = have / req;
+            if r < min_ratio {
+                min_ratio = r;
+                lim = Some((mlbl, req, have));
+            }
+        }
+        if craftable == i64::MAX {
+            craftable = 0;
+        }
+        let (pct, miss_val) = if let Some((lbl, req, have)) = lim {
+            let target = ((craftable + 1) as f64) * req;
+            let rem = (target - have).max(0.0).round() as i64;
+            let frac = ((have - (craftable as f64) * req) / req).clamp(0.0, 1.0);
+            (((frac * 100.0).round() as i64), json!({ "label": lbl, "missing": rem }))
+        } else {
+            (100, Value::Null)
+        };
+        tiers.push(json!({
+            "tier": tier, "name": tname, "owned": owned, "craftable": craftable,
+            "nextProgressPct": pct, "missingForNext": miss_val
+        }));
+    }
+
+    // Fuel
+    let fuel = if let Some(broca) = e.get("broca") {
+        let tc = broca.get("comb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let tcap = broca.get("cap").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let m_oil = e.get("inventario").and_then(|i| i.get("oil_barrel")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let m_bio = e.get("inventario").and_then(|i| i.get("biofuel")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let m_fuel = m_oil * 10000.0 + m_bio * 3000.0;
+        json!({
+            "tankCurrent": tc, "tankCap": tcap, "mochilaOil": m_oil, "mochilaBio": m_bio,
+            "totalFuel": tc + m_fuel, "burnPerMin": Value::Null, "totalHoursLeft": Value::Null
+        })
+    } else {
+        Value::Null
+    };
+
+    let esp = e.get("espada").and_then(|v| v.as_str()).unwrap_or("");
+    let pic = e.get("picareta").and_then(|v| v.as_str()).unwrap_or("");
+    let mac = e.get("machado").and_then(|v| v.as_str()).unwrap_or("");
+    let enx = e.get("enxada").and_then(|v| v.as_str()).unwrap_or("");
+    let pet = e.get("pet").and_then(|v| v.as_str()).unwrap_or("");
+
+    let forja_arr = e
+        .get("forja")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|f| {
+                    let fid = f.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let mut o = f.as_object().cloned().unwrap_or_default();
+                    o.insert("name_pt".to_string(), json!(fmt_item_name(fid, &names)));
+                    Value::Object(o)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let mut rng_meters: Vec<Value> = Vec::new();
+    if let Some(rng_obj) = e.get("rng").and_then(|v| v.as_object()) {
+        for (k, entry) in rng_obj {
+            let alvo_id = entry.get("alvo").and_then(|v| v.as_str()).unwrap_or("");
+            let alvo_pt = if alvo_id.is_empty() { String::new() } else { fmt_item_name(alvo_id, &names) };
+            let pct = entry.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let itens_cnt = entry.get("itens").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            let (cat, label, sort_k) = if let Some(rest) = k.strip_prefix("cata:") {
+                let n: i64 = rest.parse().unwrap_or(0);
+                if n >= 11 {
+                    let ka = n - 10;
+                    let tn = match ka {
+                        1 => "Básico",
+                        2 => "Quente",
+                        3 => "Ardente",
+                        4 => "Feroz",
+                        5 => "Infernal",
+                        _ => "",
+                    };
+                    ("kuudra", format!("Kuudra A{} · {}", ka, tn), (0, ka))
+                } else {
+                    ("catacumbas", format!("Catacumbas A{}", n), (1, n))
+                }
+            } else if let Some(rest) = k.strip_prefix("slayer:") {
+                let mut sp = rest.split(':');
+                let boss = sp.next().unwrap_or("Slayer");
+                let tier: i64 = sp.next().and_then(|x| x.parse().ok()).unwrap_or(0) + 1;
+                let boss_lbl = match boss {
+                    "inferno" => "Inferno",
+                    "revenant" => "Revenant",
+                    "tarantula" => "Tarântula",
+                    "voidgloom" => "Voidgloom",
+                    other => other,
+                };
+                ("slayer", format!("{} T{}", boss_lbl, tier), (2, tier))
+            } else {
+                ("outro", k.clone(), (3, 0))
+            };
+            rng_meters.push(json!({
+                "key": k,
+                "category": cat,
+                "label": label,
+                "alvoId": alvo_id,
+                "alvoName": alvo_pt,
+                "pct": (pct * 100.0).round() / 100.0,
+                "itensCount": itens_cnt,
+                "_sortA": sort_k.0,
+                "_sortB": sort_k.1
+            }));
+        }
+        rng_meters.sort_by(|a, b| {
+            let pa = a.get("_sortA").and_then(|v| v.as_i64()).unwrap_or(9);
+            let pb = b.get("_sortA").and_then(|v| v.as_i64()).unwrap_or(9);
+            let qa = a.get("_sortB").and_then(|v| v.as_i64()).unwrap_or(0);
+            let qb = b.get("_sortB").and_then(|v| v.as_i64()).unwrap_or(0);
+            (pa, qa).cmp(&(pb, qb))
+        });
+    }
+
+    json!({
+        "available": true,
+        "playerId": pid,
+        "capturedAt": cap,
+        "area": e.get("area"),
+        "camada": e.get("camada"),
+        "bosque": e.get("bosque"),
+        "nivel": e.get("nivel"),
+        "ouro": e.get("ouro"),
+        "banco": e.get("banco"),
+        "magicFind": e.get("magicFind"),
+        "velocidade": e.get("velocidade"),
+        "poderMagico": e.get("poderMagico"),
+        "equipamento": {
+            "espada": esp, "espadaNome": fmt_item_name(esp, &names),
+            "picareta": pic, "picaretaNome": fmt_item_name(pic, &names),
+            "machado": mac, "machadoNome": fmt_item_name(mac, &names),
+            "enxada": enx, "enxadaNome": fmt_item_name(enx, &names),
+            "pet": pet, "petNome": fmt_item_name(pet, &names),
+        },
+        "habilidades": e.get("habilidades"),
+        "forja": forja_arr,
+        "rngMeters": rng_meters,
+        "fuel": fuel,
+        "kuudraKeys": {
+            "stock": {
+                "essencia_carmesim": ess, "dente_kuudra": dente, "chave_catacumbas": cata_k,
+                "ench_magma_cream": magma_e, "ench_blaze_rod": blaze_e
+            },
+            "tiers": tiers
+        },
+        "minionsCount": e.get("minions").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+        "slotsMinion": e.get("slotsMinion").and_then(|v| v.as_i64()).unwrap_or(0)
+    })
+}
+
+fn handle_inventory(conn: &Connection, query: &HashMap<String, String>) -> Value {
+    let req_pid = query.get("playerId").map(|s| s.as_str()).unwrap_or("");
+    let q = query.get("q").map(|s| s.to_lowercase()).unwrap_or_default();
+    let limit = query.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(150).min(500);
+
+    let (cap, _, e) = match get_latest_estado(conn, req_pid) {
+        Some(x) => x,
+        None => return json!({ "items": [], "capturedAt": Value::Null }),
+    };
+    let names = load_names_map(conn);
+    let mut items = Vec::new();
+    for (id, tot, locs) in consolidate_inv(&e) {
+        let nm = fmt_item_name(&id, &names);
+        if !q.is_empty() && !nm.to_lowercase().contains(&q) && !id.to_lowercase().contains(&q) {
+            continue;
+        }
+        items.push(json!({ "item_id": id, "name_pt": nm, "total": tot, "locations": locs }));
+        if items.len() >= limit {
+            break;
+        }
+    }
+    json!({ "capturedAt": cap, "totalDistinctItems": items.len(), "items": items })
+}
+
+fn npc_price(id: &str) -> Option<f64> {
+    match id {
+        "gold_ingot" => Some(4.0),
+        "raw_gold" => Some(3.0),
+        "ench_gold_ingot" => Some(640.0),
+        "diamond" => Some(8.0),
+        "ench_diamond" => Some(1280.0),
+        "emerald" => Some(6.0),
+        "iron_ingot" => Some(3.0),
+        "coal" => Some(2.0),
+        "ench_coal" => Some(320.0),
+        "lapis_lazuli" | "redstone" | "melon_seeds" => Some(1.0),
+        "mithril" | "pumpkin" | "magma_cream" => Some(8.0),
+        "titanium" => Some(20.0),
+        "ench_magma_cream" => Some(1280.0),
+        "blaze_rod" => Some(9.0),
+        "ench_blaze_rod" => Some(1440.0),
+        "bone" | "rotten_flesh" | "melon_slice" | "oak_log" | "potato" | "carrot" | "sugar_cane" => Some(2.0),
+        "wheat" => Some(6.0),
+        "nether_wart" => Some(4.0),
+        "cocoa_beans" | "cactus" => Some(3.0),
+        "sludge_juice" => Some(1000.0),
+        _ => None,
+    }
+}
+
+fn resolve_owner(col_id: &str, cur_area: &str, cur_camada: &str) -> (String, String, String, bool) {
+    let celeiro = ["egg", "chicken", "feather", "beef", "leather", "mutton", "white_wool", "porkchop", "rabbit", "rabbit_hide", "rabbit_foot"];
+    if celeiro.contains(&col_id) {
+        return ("celeiro".into(), "".into(), "celeiro".into(), cur_area != "celeiro");
+    }
+    let fazenda = ["wheat", "wheat_seeds", "carrot", "potato", "melon_slice", "melon_seeds", "pumpkin", "pumpkin_seeds", "sugar_cane", "cocoa_beans", "cactus", "red_mushroom", "brown_mushroom", "nether_wart"];
+    if fazenda.contains(&col_id) {
+        return ("fazenda".into(), "".into(), "fazenda".into(), cur_area != "fazenda");
+    }
+    let logs = ["oak_log", "spruce_log", "birch_log", "jungle_log", "acacia_log", "dark_oak_log"];
+    if logs.contains(&col_id) && cur_area != "floresta" && cur_area != "bosque" && cur_area != "ilha" {
+        return ("ilha".into(), "".into(), "ilha".into(), true);
+    }
+    let mine_only = ["cobblestone", "raw_iron", "raw_gold", "diamond", "emerald", "lapis_lazuli", "redstone", "mithril", "titanium", "hard_stone", "ice", "glowstone_dust"];
+    if mine_only.contains(&col_id) && cur_area != "mina" && cur_area != "nether" && cur_area != "ilha" {
+        return ("ilha".into(), "".into(), "ilha".into(), true);
+    }
+    let non_tumba = ["string", "spider_eye", "rotten_flesh", "gunpowder", "ender_pearl", "slime_ball"];
+    if cur_area == "tumba" && non_tumba.contains(&col_id) {
+        return ("ilha".into(), "".into(), "ilha".into(), true);
+    }
+    let non_end = ["string", "spider_eye", "rotten_flesh", "gunpowder", "bone", "coal", "blaze_rod", "magma_cream", "slime_ball"];
+    if cur_area == "end" && non_end.contains(&col_id) {
+        return ("ilha".into(), "".into(), "ilha".into(), true);
+    }
+    let seg_cam = if cur_area == "mina" { cur_camada.to_string() } else { String::new() };
+    let seg_key = if !seg_cam.is_empty() { format!("{}::{}", cur_area, seg_cam) } else { cur_area.to_string() };
+    (cur_area.to_string(), seg_cam, seg_key, false)
+}
+
+fn count_stock_id(est: &Value, target: &str) -> f64 {
+    let mut sum = est.get("inventario").and_then(|i| i.get(target)).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if let Some(gd) = est.get("guardado").and_then(|v| v.as_object()) {
+        for bag in gd.values() {
+            sum += bag.get(target).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        }
+    }
+    sum
+}
+
+fn handle_farm(conn: &Connection, query: &HashMap<String, String>) -> Value {
+    let win_str = query.get("windowMin").map(|s| s.as_str()).unwrap_or("60");
+    let win_min: i64 = if win_str == "all" { 0 } else { win_str.parse().unwrap_or(60) };
+    let area_filter = query.get("area").cloned().unwrap_or_default();
+    let pid_filter = query.get("playerId").cloned().unwrap_or_default();
+    let since = if win_min > 0 { now_ms() - win_min * 60_000 } else { 0 };
+    let names = load_names_map(conn);
+
+    let mut bazar: HashMap<String, f64> = HashMap::new();
+    if let Ok(mut st) = conn.prepare("SELECT item_id, COALESCE(compra, venda) FROM bazar_prices") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))) {
+            for (k, v) in rows.flatten() {
+                if let Some(p) = v {
+                    bazar.insert(k, p);
+                }
+            }
+        }
+    }
+
+    let mut snaps: Vec<(String, i64, String, String, Value)> = Vec::new();
+    let sql = if !pid_filter.is_empty() {
+        "SELECT COALESCE(player_id,''), captured_at, COALESCE(area,''), COALESCE(camada,''), estado_json FROM state_snapshots WHERE captured_at >= ?1 AND player_id = ?2 ORDER BY captured_at ASC"
+    } else {
+        "SELECT COALESCE(player_id,''), captured_at, COALESCE(area,''), COALESCE(camada,''), estado_json FROM state_snapshots WHERE captured_at >= ?1 ORDER BY captured_at ASC"
+    };
+
+    if let Ok(mut st) = conn.prepare(sql) {
+        let mut parse_row = |pid: String, cap: i64, ar: String, cm: String, js: String| {
+            if let Ok(v) = serde_json::from_str::<Value>(&js) {
+                let p = if pid.is_empty() { v.get("id").and_then(|x| x.as_str()).unwrap_or("def").to_string() } else { pid };
+                snaps.push((p, cap, ar, cm, v));
+            }
+        };
+        if !pid_filter.is_empty() {
+            if let Ok(rows) = st.query_map(params![since, pid_filter], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))) {
+                for (p, c, a, m, j) in rows.flatten() { parse_row(p, c, a, m, j); }
+            }
+        } else if let Ok(rows) = st.query_map(params![since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))) {
+            for (p, c, a, m, j) in rows.flatten() { parse_row(p, c, a, m, j); }
+        }
+    }
+
+    if snaps.len() < 2 {
+        return json!({ "mode": "exact", "snapshotCount": snaps.len(), "elapsedSeconds": 0, "xpPerHour": 0, "segments": [], "areas": [], "items": [] });
+    }
+
+    struct ItemAcc {
+        seg_key: String, area: String, camada: String, item_id: String, label_override: Option<String>,
+        total_qty: f64, direct_qty: f64, is_direct_ench: bool, ench_npc: f64,
+    }
+
+    let mut seg_time: HashMap<String, i64> = HashMap::new();
+    let mut seg_meta: HashMap<String, (String, String)> = HashMap::new();
+    let mut seg_xp: HashMap<String, f64> = HashMap::new();
+    let mut items_map: HashMap<String, ItemAcc> = HashMap::new();
+    let mut prev_by_p: HashMap<String, (i64, String, String, Value)> = HashMap::new();
+    let mut total_valid_ms: i64 = 0;
+
+    for (pid, cap, ar, cm, est) in snaps {
+        if let Some((pcap, par, pcm, pest)) = prev_by_p.get(&pid) {
+            let dt = cap - *pcap;
+            if dt > 0 && dt <= 7_200_000 {
+                total_valid_ms += dt;
+                let seg_area = if !ar.is_empty() { ar.clone() } else if !par.is_empty() { par.clone() } else { "desconhecido".into() };
+                let seg_cam = if seg_area == "mina" { if !cm.is_empty() { cm.clone() } else { pcm.clone() } } else { String::new() };
+                let seg_key = if !seg_cam.is_empty() { format!("{}::{}", seg_area, seg_cam) } else { seg_area.clone() };
+
+                if area_filter.is_empty() || seg_area == area_filter || seg_key == area_filter {
+                    *seg_time.entry(seg_key.clone()).or_insert(0) += dt;
+                    seg_meta.entry(seg_key.clone()).or_insert((seg_area.clone(), seg_cam.clone()));
+                }
+
+                if let (Some(c1), Some(c2)) = (pest.get("colecoes").and_then(|v| v.as_object()), est.get("colecoes").and_then(|v| v.as_object())) {
+                    for (col_id, v2) in c2 {
+                        if col_id.ends_with("_rough") { continue; }
+                        let d = v2.as_f64().unwrap_or(0.0) - c1.get(col_id).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        if d > 0.0 {
+                            let (oa, oc, osk, is_pass) = resolve_owner(col_id, &seg_area, &seg_cam);
+                            if !area_filter.is_empty() && oa != area_filter && osk != area_filter { continue; }
+                            if is_pass {
+                                seg_meta.entry(osk.clone()).or_insert((oa.clone(), String::new()));
+                            }
+                            let k = format!("{}||{}", osk, col_id);
+                            let ent = items_map.entry(k).or_insert(ItemAcc {
+                                seg_key: osk, area: oa, camada: oc, item_id: col_id.clone(),
+                                label_override: None, total_qty: 0.0, direct_qty: 0.0, is_direct_ench: false, ench_npc: 0.0,
+                            });
+                            ent.total_qty += d;
+                        }
+                    }
+
+                    // Direct Ench drops in Tumba
+                    if seg_area == "tumba" && (area_filter.is_empty() || area_filter == "tumba") {
+                        let specs = [
+                            ("magma_cream", "ench_magma_cream", "Creme de Magma Encantado (Drop + Comp.)", 1280.0),
+                            ("blaze_rod", "ench_blaze_rod", "Vara de Blaze Encantada (Drop + Comp.)", 1440.0),
+                            ("coal", "ench_coal", "Carvão Encantado (Drop + Comp.)", 320.0),
+                        ];
+                        for (base_id, ench_id, lbl, npc_p) in specs {
+                            let col_d = (c2.get(base_id).and_then(|v| v.as_f64()).unwrap_or(0.0)
+                                - c1.get(base_id).and_then(|v| v.as_f64()).unwrap_or(0.0)).max(0.0);
+                            let sb_d = count_stock_id(&est, base_id) - count_stock_id(pest, base_id);
+                            let se_d = count_stock_id(&est, ench_id) - count_stock_id(pest, ench_id);
+                            let mut direct = 0.0;
+                            if se_d >= 0.0 {
+                                let est_dir = ((sb_d + se_d * 160.0 - col_d) / 160.0).round();
+                                if est_dir > 0.0 && est_dir <= 25.0 { direct = est_dir; }
+                            }
+                            let tot_gain = col_d / 160.0 + direct;
+                            if tot_gain > 0.0 {
+                                let k = format!("tumba||{}", ench_id);
+                                let ent = items_map.entry(k).or_insert(ItemAcc {
+                                    seg_key: "tumba".into(), area: "tumba".into(), camada: String::new(),
+                                    item_id: ench_id.into(), label_override: Some(lbl.into()),
+                                    total_qty: 0.0, direct_qty: 0.0, is_direct_ench: true, ench_npc: npc_p,
+                                });
+                                ent.total_qty += tot_gain;
+                                ent.direct_qty += direct;
+                            }
+                        }
+                    }
+                }
+
+                if let (Some(h1), Some(h2)) = (pest.get("habilidades").and_then(|v| v.as_object()), est.get("habilidades").and_then(|v| v.as_object())) {
+                    let mut xpd = 0.0;
+                    for (sk, v2) in h2 {
+                        let d = v2.as_f64().unwrap_or(0.0) - h1.get(sk).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        if d > 0.0 { xpd += d; }
+                    }
+                    if xpd > 0.0 {
+                        *seg_xp.entry(seg_key).or_insert(0.0) += xpd;
+                    }
+                }
+            }
+        }
+        prev_by_p.insert(pid, (cap, ar, cm, est));
+    }
+
+    for sk in seg_meta.keys() {
+        if !seg_time.contains_key(sk) && total_valid_ms > 0 {
+            seg_time.insert(sk.clone(), total_valid_ms);
+        }
+    }
+
+    let mut seg_gold: HashMap<String, i64> = HashMap::new();
+    let mut out_items: Vec<(i64, Value)> = Vec::new();
+
+    for acc in items_map.into_values() {
+        let ms = (*seg_time.get(&acc.seg_key).unwrap_or(&1000)).max(1000) as f64;
+        let hours = ms / 3_600_000.0;
+        let per_h = acc.total_qty / hours;
+        let per_8h = per_h * 8.0;
+
+        if acc.is_direct_ench {
+            let up = bazar.get(&acc.item_id).copied().unwrap_or(acc.ench_npc);
+            let src = if bazar.contains_key(&acc.item_id) { "Bazar" } else { "NPC" };
+            let gph = (per_h * up).round() as i64;
+            let dir_gph = ((acc.direct_qty / hours) * up).round() as i64;
+            *seg_gold.entry(acc.seg_key.clone()).or_insert(0) += dir_gph;
+            out_items.push((gph, json!({
+                "area": acc.area, "camada": if acc.camada.is_empty() { Value::Null } else { json!(acc.camada) },
+                "segKey": acc.seg_key, "item_id": acc.item_id, "name_pt": acc.label_override,
+                "totalQty": (acc.total_qty * 10.0).round() / 10.0,
+                "sampleSeconds": (ms / 1000.0).round() as i64,
+                "perHour": (per_h * 10.0).round() / 10.0,
+                "per8Hours": per_8h.round() as i64,
+                "enchPerHour": (per_h * 10.0).round() / 10.0,
+                "enchPer8Hours": per_8h.round() as i64,
+                "unitPrice": up, "priceSource": src, "estimatedGoldPerHour": gph
+            })));
+            continue;
+        }
+
+        let ench_h = if acc.item_id.starts_with("ench_") { per_h } else { per_h / 160.0 };
+        let price_key = if acc.item_id == "raw_gold" && acc.camada == "anas_reais" { "gold_ingot" } else { &acc.item_id };
+        let (up, src) = if let Some(&bp) = bazar.get(price_key) {
+            (Some(bp), Some("Bazar"))
+        } else if let Some(np) = npc_price(price_key) {
+            (Some(np), Some("NPC"))
+        } else {
+            (None, None)
+        };
+        let gph = up.map(|p| (per_h * p).round() as i64);
+        if let Some(g) = gph {
+            *seg_gold.entry(acc.seg_key.clone()).or_insert(0) += g;
+        }
+        let nm = if acc.item_id == "raw_gold" && acc.camada == "anas_reais" {
+            "Lingote de Ouro".to_string()
+        } else {
+            fmt_item_name(&acc.item_id, &names)
+        };
+        out_items.push((gph.unwrap_or(0), json!({
+            "area": acc.area, "camada": if acc.camada.is_empty() { Value::Null } else { json!(acc.camada) },
+            "segKey": acc.seg_key, "item_id": acc.item_id, "name_pt": nm,
+            "totalQty": acc.total_qty.round() as i64,
+            "sampleSeconds": (ms / 1000.0).round() as i64,
+            "perHour": (per_h * 10.0).round() / 10.0,
+            "per8Hours": per_8h.round() as i64,
+            "enchPerHour": (ench_h * 100.0).round() / 100.0,
+            "enchPer8Hours": (ench_h * 8.0 * 10.0).round() / 10.0,
+            "unitPrice": up, "priceSource": src, "estimatedGoldPerHour": gph
+        })));
+    }
+
+    out_items.sort_by(|a, b| b.0.cmp(&a.0));
+    let items_json: Vec<Value> = out_items.into_iter().map(|(_, v)| v).collect();
+
+    let mut segs: Vec<(i64, Value)> = seg_time
+        .iter()
+        .filter_map(|(sk, &ms)| {
+            let (ar, cm) = seg_meta.get(sk)?;
+            let hrs = (ms as f64 / 3_600_000.0).max(1.0 / 3600.0);
+            let xph = (*seg_xp.get(sk).unwrap_or(&0.0) / hrs).round() as i64;
+            let gph = *seg_gold.get(sk).unwrap_or(&0);
+            Some((gph, json!({
+                "segKey": sk, "area": ar, "camada": if cm.is_empty() { Value::Null } else { json!(cm) },
+                "sampleSeconds": ms / 1000, "xpPerHour": xph, "estimatedGoldPerHour": gph
+            })))
+        })
+        .collect();
+    segs.sort_by(|a, b| b.0.cmp(&a.0));
+    let segments: Vec<Value> = segs.into_iter().map(|(_, v)| v).collect();
+    let areas: Vec<Value> = segments
+        .iter()
+        .map(|s| json!({ "area": s["segKey"], "labelArea": s["area"], "camada": s["camada"], "events": s["sampleSeconds"] }))
+        .collect();
+
+    let tot_ms: i64 = seg_time.values().sum();
+    let tot_xp: f64 = seg_xp.values().sum();
+    let tot_xph = if tot_ms > 0 { (tot_xp / (tot_ms as f64 / 3_600_000.0)).round() as i64 } else { 0 };
+
+    json!({
+        "mode": "exact", "snapshotCount": prev_by_p.len(), "elapsedSeconds": tot_ms / 1000,
+        "xpPerHour": tot_xph, "segments": segments, "areas": areas, "items": items_json
+    })
+}
+
+fn floor_label(andar: i64) -> String {
+    match andar {
+        1..=7 => format!("Catacumbas {}", ["I","II","III","IV","V","VI","VII"][(andar-1) as usize]),
+        11 => "Kuudra Básico".into(),
+        12 => "Kuudra Quente".into(),
+        13 => "Kuudra Ardente".into(),
+        14 => "Kuudra Feroz".into(),
+        15 => "Kuudra Infernal".into(),
+        _ => format!("Andar {}", andar),
+    }
+}
+
+fn entry_gold(andar: i64) -> f64 {
+    match andar {
+        2 => 50_000.0, 3 => 150_000.0, 4 => 300_000.0, 5 => 500_000.0,
+        11 => 100_000.0, 12 => 250_000.0, 13 => 500_000.0, 14 => 1_000_000.0, 15 => 2_000_000.0,
+        _ => 0.0,
+    }
+}
+
+fn handle_dungeons(conn: &Connection, query: &HashMap<String, String>) -> Value {
+    let dtype = query.get("type").map(|s| s.as_str()).unwrap_or("all");
+    let limit = query.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(50).min(200);
+    let since = query.get("since").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let pid = query.get("playerId").map(|s| s.as_str()).unwrap_or("");
+    let names = load_names_map(conn);
+
+    let mut conds = Vec::new();
+    if dtype == "catacumbas" { conds.push("is_kuudra = 0".to_string()); }
+    if dtype == "kuudra" { conds.push("is_kuudra = 1".to_string()); }
+    if !pid.is_empty() {
+        let escaped = pid.replace('\'', "");
+        if escaped == "22ae66a71441" {
+            conds.push(format!("(player_id = '{}' OR player_id IS NULL)", escaped));
+        } else {
+            conds.push(format!("player_id = '{}'", escaped));
+        }
+    }
+    let all_where = if conds.is_empty() { String::new() } else { format!("WHERE {}", conds.join(" AND ")) };
+    let all_time: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM dungeon_runs {}", all_where), [], |r| r.get(0)).unwrap_or(0);
+
+    if since > 0 { conds.push(format!("finished_at >= {}", since)); }
+    let sql_where = if conds.is_empty() { String::new() } else { format!("WHERE {}", conds.join(" AND ")) };
+
+    let mut runs = Vec::new();
+    let mut grade_counts: HashMap<String, i64> = HashMap::new();
+    let mut drop_totals: HashMap<String, f64> = HashMap::new();
+    let mut total_wins = 0i64;
+    let mut total_gold = 0.0;
+    let mut total_entry = 0.0;
+    let mut total_xp = 0.0;
+    let mut total_ms = 0i64;
+    let mut timed = 0i64;
+
+    struct FlAcc { andar: i64, is_k: bool, runs: i64, splus: i64, keys_ret: i64, ms: i64, timed: i64, gold: f64, xp: f64, drops: HashMap<String, (f64, i64)> }
+    let mut floors: HashMap<i64, FlAcc> = HashMap::new();
+
+    if let Ok(mut st) = conn.prepare(&format!("SELECT corrida_id, finished_at, COALESCE(andar,0), is_kuudra, ok, COALESCE(nota,'—'), COALESCE(tempo_ms,0), COALESCE(mortes,0), COALESCE(xp,0), COALESCE(ouro,0), COALESCE(itens_json,'{{}}'), COALESCE(jogadores_json,'[]') FROM dungeon_runs {} ORDER BY finished_at DESC", sql_where)) {
+        if let Ok(rows) = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, i64>(6)?, r.get::<_, i64>(7)?,
+                r.get::<_, f64>(8)?, r.get::<_, f64>(9)?, r.get::<_, String>(10)?, r.get::<_, String>(11)?,
+            ))
+        }) {
+            for (cid, fin, andar, isk, ok, nota, tms, mortes, xp, ouro, ijs, jjs) in rows.flatten() {
+                if ok != 0 { total_wins += 1; }
+                total_gold += ouro;
+                total_entry += entry_gold(andar);
+                total_xp += xp;
+                if tms > 0 { total_ms += tms; timed += 1; }
+                if nota != "—" { *grade_counts.entry(nota.clone()).or_insert(0) += 1; }
+
+                let itens_obj: Map<String, Value> = serde_json::from_str(&ijs).unwrap_or_default();
+                let mut ret_key = false;
+                let fl = floors.entry(andar).or_insert(FlAcc { andar, is_k: isk != 0, runs: 0, splus: 0, keys_ret: 0, ms: 0, timed: 0, gold: 0.0, xp: 0.0, drops: HashMap::new() });
+                fl.runs += 1;
+                if nota == "S+" { fl.splus += 1; }
+                if tms > 0 { fl.ms += tms; fl.timed += 1; }
+                fl.gold += ouro;
+                fl.xp += xp;
+
+                let mut dlist = Vec::new();
+                for (id, qv) in itens_obj {
+                    let q = qv.as_f64().unwrap_or(0.0);
+                    *drop_totals.entry(id.clone()).or_insert(0.0) += q;
+                    if q > 0.0 {
+                        let fd = fl.drops.entry(id.clone()).or_insert((0.0, 0));
+                        fd.0 += q; fd.1 += 1;
+                    }
+                    if id.starts_with("chave_") && q > 0.0 { ret_key = true; }
+                    dlist.push(json!({ "item_id": id, "name_pt": fmt_item_name(&id, &names), "qty": q }));
+                }
+                if ret_key { fl.keys_ret += 1; }
+
+                let jogs_raw: Vec<Value> = serde_json::from_str(&jjs).unwrap_or_default();
+                let tot_dmg: f64 = jogs_raw.iter().filter_map(|j| j.get("dano").and_then(|v| v.as_f64())).sum();
+                let mut jogs_out: Vec<Value> = jogs_raw.iter().map(|j| {
+                    let d = j.get("dano").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let pct = if tot_dmg > 0.0 { ((d / tot_dmg) * 1000.0).round() / 10.0 } else { 0.0 };
+                    let esp = j.get("espada").and_then(|v| v.as_str()).map(|s| fmt_item_name(s, &names));
+                    json!({
+                        "nick": j.get("nick"), "papel": j.get("papel"), "dano": d, "danoPct": pct,
+                        "cura": j.get("cura").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        "tankado": j.get("tankado").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        "mortes": j.get("mortes").and_then(|v| v.as_i64()).unwrap_or(0),
+                        "espada": esp
+                    })
+                }).collect();
+                jogs_out.sort_by(|a, b| b["dano"].as_f64().partial_cmp(&a["dano"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
+
+                runs.push(json!({
+                    "corrida_id": cid, "finished_at": fin, "andar": andar, "floorLabel": floor_label(andar),
+                    "isKuudra": isk != 0, "ok": ok != 0, "nota": nota, "tempo_ms": tms, "mortes": mortes,
+                    "xp": xp, "ouro": ouro, "returnedKey": ret_key, "drops": dlist, "jogadores": jogs_out
+                }));
+            }
+        }
+    }
+
+    let total_runs = runs.len() as i64;
+    let mut by_floor: Vec<(i64, Value)> = floors.into_values().map(|f| {
+        let mut fdrops: Vec<(f64, Value)> = f.drops.into_iter().map(|(id, (tot, rwd))| {
+            (tot, json!({
+                "item_id": id, "name_pt": fmt_item_name(&id, &names), "total": tot, "runsWithDrop": rwd,
+                "dropRatePct": if f.runs > 0 { ((rwd as f64 / f.runs as f64)*1000.0).round()/10.0 } else { 0.0 },
+                "avgPerRun": if f.runs > 0 { ((tot / f.runs as f64)*100.0).round()/100.0 } else { 0.0 },
+                "isRare": id.starts_with("sb_") || id.starts_with("pet_")
+            }))
+        }).collect();
+        fdrops.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        (f.andar, json!({
+            "andar": f.andar, "label": floor_label(f.andar), "isKuudra": f.is_k, "runs": f.runs,
+            "sPlusRate": if f.runs > 0 { ((f.splus as f64 / f.runs as f64)*1000.0).round()/10.0 } else { 0.0 },
+            "keysReturned": f.keys_ret, "netKeysSpent": (f.runs - f.keys_ret).max(0),
+            "keyReturnRate": if f.runs > 0 { ((f.keys_ret as f64 / f.runs as f64)*1000.0).round()/10.0 } else { 0.0 },
+            "avgTimeSec": if f.timed > 0 { json!(f.ms / f.timed / 1000) } else { Value::Null },
+            "avgGold": if f.runs > 0 { (f.gold / f.runs as f64).round() as i64 } else { 0 },
+            "avgXp": if f.runs > 0 { (f.xp / f.runs as f64).round() as i64 } else { 0 },
+            "drops": fdrops.into_iter().map(|(_,v)| v).collect::<Vec<_>>()
+        }))
+    }).collect();
+    by_floor.sort_by_key(|(a, _)| *a);
+
+    let mut dsum: Vec<(f64, Value)> = drop_totals.into_iter().map(|(id, tot)| {
+        (tot, json!({
+            "item_id": id, "name_pt": fmt_item_name(&id, &names), "total": tot,
+            "avgPerRun": if total_runs > 0 { ((tot / total_runs as f64)*100.0).round()/100.0 } else { 0.0 }
+        }))
+    }).collect();
+    dsum.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    runs.truncate(limit);
+    json!({
+        "allTimeTotalRuns": all_time,
+        "totalRuns": total_runs,
+        "totalWins": total_wins,
+        "winRate": if total_runs > 0 { ((total_wins as f64 / total_runs as f64)*1000.0).round()/10.0 } else { 0.0 },
+        "avgTimeSec": if timed > 0 { json!(total_ms / timed / 1000) } else { Value::Null },
+        "totalGold": total_gold, "totalEntryGold": total_entry, "netGold": total_gold - total_entry,
+        "totalXp": total_xp, "gradeCounts": grade_counts,
+        "rareTracker": { "totalRareDrops": 0, "runsSinceLastRare": total_runs, "lastRareDrop": Value::Null },
+        "byFloor": by_floor.into_iter().map(|(_,v)| v).collect::<Vec<_>>(),
+        "dropsSummary": dsum.into_iter().map(|(_,v)| v).collect::<Vec<_>>(),
+        "runs": runs
+    })
+}
+
+fn handle_combat(conn: &Connection, query: &HashMap<String, String>) -> Value {
+    let win_str = query.get("windowMin").map(|s| s.as_str()).unwrap_or("all");
+    let win_min: i64 = if win_str == "all" { 0 } else { win_str.parse().unwrap_or(0) };
+    let area = query.get("area").cloned().unwrap_or_default();
+    let pid = query.get("playerId").map(|s| s.as_str()).unwrap_or("");
+    let since = if win_min > 0 { now_ms() - win_min * 60_000 } else { 0 };
+    let names = load_names_map(conn);
+
+    let mut conds = vec![format!("recorded_at >= {}", since)];
+    if !pid.is_empty() {
+        let esc = pid.replace('\'', "");
+        if esc == "22ae66a71441" { conds.push(format!("(player_id = '{}' OR player_id IS NULL)", esc)); }
+        else { conds.push(format!("player_id = '{}'", esc)); }
+    }
+    let area_where = conds.join(" AND ");
+    if !area.is_empty() {
+        conds.push(format!("area = '{}'", area.replace('\'', "")));
+    }
+    let full_where = conds.join(" AND ");
+
+    let mut areas = Vec::new();
+    if let Ok(mut st) = conn.prepare(&format!("SELECT COALESCE(area,''), COUNT(*) as h FROM combat_hits WHERE {} GROUP BY area ORDER BY h DESC", area_where)) {
+        if let Ok(rows) = st.query_map([], |r| Ok(json!({ "area": r.get::<_, String>(0)?, "hits": r.get::<_, i64>(1)? }))) {
+            for r in rows.flatten() { areas.push(r); }
+        }
+    }
+
+    let mut raw_rows = Vec::new();
+    let mut best_by_area: HashMap<String, f64> = HashMap::new();
+    if let Ok(mut st) = conn.prepare(&format!(
+        "SELECT COALESCE(area,''), COALESCE(weapon_id,''), COUNT(*), AVG(dano), MAX(dano), SUM(critico),
+                AVG(CASE WHEN critico=0 THEN dano END), AVG(CASE WHEN critico=1 THEN dano END)
+         FROM combat_hits WHERE {} GROUP BY area, weapon_id ORDER BY area ASC, AVG(dano) DESC", full_where
+    )) {
+        if let Ok(rows) = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
+                r.get::<_, f64>(3).unwrap_or(0.0), r.get::<_, f64>(4).unwrap_or(0.0),
+                r.get::<_, i64>(5).unwrap_or(0), r.get::<_, Option<f64>>(6)?, r.get::<_, Option<f64>>(7)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let b = best_by_area.entry(row.0.clone()).or_insert(0.0);
+                if row.3 > *b { *b = row.3; }
+                raw_rows.push(row);
+            }
+        }
+    }
+
+    let weapons: Vec<Value> = raw_rows.into_iter().map(|(ar, wid, hits, avg, mx, crits, avgn, avgc)| {
+        let best = (*best_by_area.get(&ar).unwrap_or(&avg)).max(1.0);
+        let rel = ((avg / best) * 1000.0).round() / 10.0;
+        let cr = if hits > 0 { ((crits as f64 / hits as f64) * 1000.0).round() / 10.0 } else { 0.0 };
+        json!({
+            "area": ar, "weapon_id": wid, "weapon_name": fmt_item_name(&wid, &names),
+            "totalHits": hits, "avgDamage": avg.round() as i64,
+            "avgNormal": avgn.map(|x| x.round() as i64),
+            "avgCrit": avgc.map(|x| x.round() as i64),
+            "maxCrit": mx.round() as i64, "critRate": cr,
+            "relativePct": rel, "isBestInArea": avg >= best * 0.999
+        })
+    }).collect();
+
+    json!({ "areas": areas, "weapons": weapons })
+}

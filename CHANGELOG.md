@@ -1,0 +1,41 @@
+# Changelog
+
+Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
+
+## [v2.5.0] - 2026-12-01
+### Adicionado
+- Painel visual **🎲 RNG Meter** na aba *Meu Estado & Estoque* do Dashboard (Kuudra A1–A5, Catacumbas e Slayers com filtro rápido e barras de progresso).
+- Comando `/rng` no Bot do Telegram.
+### Melhorado
+- Estoque Consolidado agora agrupa todos os baús (`bau:x,y,z`) em **`Ilha`** (e `bolsa*` em `Mochila`, `guarda*` em `Guarda-Roupa`, `fazenda:*` em `Fazenda`).
+
+## [v2.4.3] - 2026-12-01
+### Corrigido
+- Corrigido vazamento de RAM no Modo Estático / 0D Puro causado pelo acúmulo de callbacks em `0 FPS` absoluto; implementado tick leve de limpeza a cada 1,5s com canvas oculto (~`4×2 px`).
+### Adicionado
+- Opções de Auto-Limpeza a cada `1 min` e `2 min`.
+
+## [v2.4.2] - 2026-12-01
+### Corrigido
+- Exibição real dos andares do Kuudra (`1–5` com nome do tier: Básico, Quente, Ardente, Feroz, Infernal) e formatação de ouro (`1.92M`) no Alerta DG e `/kuudra`.
+
+## [v2.4.1] - 2026-12-01
+### Melhorado
+- Interface lateral simplificada: unificação dos modos em um único seletor limpo (`🎮 Normal`, `🌾 Farm 3D`, `🧊 Estático`, `⚡ 0D Puro`).
+
+## [v2.4.0] - 2026-12-01
+### Adicionado
+- Corte de Mipmaps WebGL (`-33%` de VRAM em texturas), `UI Lite` CSS, `EcoQoS` nativo do Windows 11, flags anti-ruído do WebView2 e modo experimental `0D Puro (Sem GPU)`.
+
+## [v2.3.0 – v2.3.3] - 2026-12-01
+### Adicionado
+- Bot do Telegram 100% nativo em Rust via `WinHTTP` (alertas de equipamentos, gemas Impecáveis/Perfeitas, Alerta DG unificado, conta desconectada e comandos `/status`, `/item`, `/skill`, `/kuudra`, `/farm`).
+- Simplificação para 1 único seletor de FPS (Global e Individual).
+- Menu da bandeja enxuto (`Otimizar RAM Agora` e `Sair`) + duplo clique no ícone do Enderman para reabrir o app.
+### Corrigido
+- Filtro de equipamentos por palavra inteira (eliminando falsos alertas de `string`/Linha) e inclusão de slots de `armadura`/Guarda-Roupa na contagem total.
+
+## [v2.0.0 – v2.2.0] - 2026-11-30
+### Adicionado
+- Reescrita completa para arquitetura de **Ambiente WebView2 Único** (`wry-patched` com `SetProfileName`), fundindo serviços de Rede e Áudio in-process.
+- Cockpit 3 colunas com controles independentes de FPS, Resolução 3D (`144p` a `Nativo`), Zoom, Som nativo (`SetIsMuted`), telemetria RAM/CPU com *sparklines* e Dashboard Zero-RAM sob demanda.

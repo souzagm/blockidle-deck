@@ -1,0 +1,30 @@
+# Build & Rust artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.exe.new
+
+# Dados pessoais, credenciais e banco de dados (NUNCA subir!)
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+rust_accounts.json
+rust_deck_config.json
+rust_telegram.json
+accounts.json
+tabs.json
+settings.json
+wv2_unified/
+wv2_profiles/
+.env
+.env.*
+
+# Scripts locais com caminhos absolutos da máquina
+compilar.ps1
+stamp-icon.mjs
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/

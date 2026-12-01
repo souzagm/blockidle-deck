@@ -1,0 +1,1292 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BlockIdle Analyst — Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --accent: #38bdf8;
+      --green: #4ade80;
+      --gold: #facc15;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 18px 22px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    h1 { margin: 0; font-size: 20px; }
+    .subtitle { color: var(--muted); font-size: 13px; margin-top: 3px; }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .tab {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 8px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .tab.active {
+      background: #1e293b;
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .card-label { color: var(--muted); font-size: 12px; }
+    .card-value { font-size: 20px; font-weight: 700; margin-top: 5px; color: var(--accent); }
+    .card-value.gold { color: var(--gold); }
+    .card-value.green { color: var(--green); }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      margin-bottom: 16px;
+    }
+    .panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .panel-header h2 { margin: 0; font-size: 15px; }
+    .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input[type="search"], select {
+      background: #0f172a;
+      border: 1px solid #334155;
+      color: var(--text);
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+    }
+    .grid-2 { display: grid; grid-template-columns: 1.1fr 1fr; gap: 16px; }
+    @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
+    .scroll { overflow: auto; max-height: 60vh; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); position: sticky; top: 0; background: var(--panel); }
+    tr.clickable { cursor: pointer; }
+    tr.clickable:hover { background: #1e293b; }
+    .tag {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      background: #1e293b;
+      color: #7dd3fc;
+    }
+    .tag.green { background: #14532d; color: var(--green); }
+    pre {
+      margin: 0;
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 12px;
+      line-height: 1.45;
+      overflow: auto;
+      max-height: 60vh;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #cbd5e1;
+    }
+    .muted { color: var(--muted); font-size: 12px; }
+    .hidden { display: none; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wiki-item { padding: 10px 0; border-bottom: 1px solid var(--border); }
+    .wiki-item h3 { margin: 0 0 4px 0; font-size: 14px; }
+    .prog-wrap {
+      width: 100%;
+      height: 6px;
+      background: #1f2937;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 6px;
+    }
+    .prog-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.4s ease;
+    }
+    .prog-low { background: #f59e0b; }
+    .prog-mid { background: #38bdf8; }
+    .prog-ok  { background: #4ade80; }
+    .prog-label { font-size: 11px; color: var(--muted); margin-top: 3px; }
+    .farm-top-row {
+      display: grid;
+      grid-template-columns: 1fr 1.6fr;
+      gap: 14px;
+      margin-bottom: 14px;
+      align-items: stretch;
+    }
+    @media (max-width: 1100px) {
+      .farm-top-row { grid-template-columns: 1fr; }
+    }
+    .kuudra-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(95px, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+    @media (max-width: 760px) {
+      .kuudra-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    .kuudra-tier {
+      background: #0f172a;
+      border: 1px solid #1f2937;
+      border-radius: 8px;
+      padding: 8px 9px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .kuudra-tier.can-craft { border-color: #166534; }
+    .kuudra-num { font-size: 20px; font-weight: 700; color: var(--green); margin: 3px 0; }
+    .kuudra-num.zero { color: #64748b; }
+    .kuudra-mat-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .kuudra-mat-bar strong { color: #e5e7eb; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>BlockIdle Analyst — Dashboard Local</h1>
+      <div class="subtitle">Monitoramento passivo multi-conta • Métricas de farm, estoque consolidado e Wiki</div>
+    </div>
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+      <label style="display:flex;align-items:center;gap:7px;background:#0f172a;border:1px solid #10b981;padding:6px 11px;border-radius:8px;font-size:13px;color:#ecfdf5">
+        <span>👤 Conta:</span>
+        <select id="playerSelect" style="background:#0f172a;color:#6ee7b7;border:none;font-weight:700;font-size:13px;outline:none;cursor:pointer">
+          <option value="">Carregando...</option>
+        </select>
+      </label>
+      <div id="statusText" class="muted">Atualizando...</div>
+    </div>
+  </header>
+
+  <section class="cards">
+    <div class="card">
+      <div class="card-label">Área Atual</div>
+      <div id="curArea" class="card-value green">—</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Ouro (Bolsa / Banco)</div>
+      <div id="curGold" class="card-value gold">—</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Magic Find / Velocidade</div>
+      <div id="curStats" class="card-value">—</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Combustível da Broca</div>
+      <div id="curFuel" class="card-value">—</div>
+      <div id="curFuelSub" class="muted" style="margin-top:3px">—</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Nível / Poder Mágico</div>
+      <div id="curCounts" class="card-value">—</div>
+    </div>
+  </section>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="farm">Farm ao Vivo</button>
+    <button class="tab" data-tab="dungeons">Catacumbas & Kuudra</button>
+    <button class="tab" data-tab="combat">Combate & Armas</button>
+    <button class="tab" data-tab="state">Meu Estado & Estoque</button>
+  </nav>
+
+  <!-- ABA 1: FARM AO VIVO -->
+  <section id="tab-farm" class="tab-content">
+    <div class="farm-top-row">
+      <div id="farmSegments" class="cards" style="margin-bottom:0"></div>
+      <div id="kuudraPanel" class="card" style="display:flex;flex-direction:column;justify-content:space-between">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
+          <strong style="font-size:13px;color:#f8fafc">Mostruário — Chaves do Kuudra (Andares 1 a 5)</strong>
+          <div id="kuudraStockBar" class="kuudra-mat-bar"></div>
+        </div>
+        <div id="kuudraGrid" class="kuudra-grid"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-header">
+        <h2>Taxa de Farm por Item e Área</h2>
+        <div class="controls">
+          <select id="farmMode">
+            <option value="exact" selected>Exato (Coleções · funciona em 2º plano)</option>
+            <option value="sse">Tempo Real (Eventos SSE)</option>
+          </select>
+          <select id="farmWindow">
+            <option value="5">Últimos 5 min</option>
+            <option value="15">Últimos 15 min</option>
+            <option value="60" selected>Última 1 hora</option>
+            <option value="1440">Últimas 24h</option>
+            <option value="all">Todo histórico</option>
+          </select>
+          <select id="farmArea">
+            <option value="">Todas as áreas</option>
+          </select>
+          <span id="farmElapsed" class="muted"></span>
+        </div>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Área</th>
+              <th>Item</th>
+              <th>Coletado (Amostra)</th>
+              <th>Projeção 1h</th>
+              <th>Projeção 8h</th>
+              <th>Valor Unit.</th>
+              <th>Est. Ouro / Hora</th>
+            </tr>
+          </thead>
+          <tbody id="farmBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ABA 1A: CATACUMBAS & KUUDRA -->
+  <section id="tab-dungeons" class="tab-content hidden">
+    <div class="panel" style="padding:10px 14px;margin-bottom:14px">
+      <div class="panel-header" style="margin-bottom:0">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <strong style="font-size:13px">Período de Análise:</strong>
+          <select id="dungeonPeriodMode">
+            <option value="all" selected>Todo Histórico</option>
+            <option value="session">Sessão Atual (desde o reset)</option>
+          </select>
+          <select id="dungeonType">
+            <option value="all" selected>Catacumbas + Kuudra</option>
+            <option value="catacumbas">Só Catacumbas</option>
+            <option value="kuudra">Só Kuudra</option>
+          </select>
+          <span id="dungeonSessionInfo" class="muted"></span>
+        </div>
+        <div class="controls">
+          <button id="btnResetDungeonSession" class="tab" style="padding:6px 12px;border-color:#b45309;color:#fdba74">🔄 Resetar Sessão</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="dungeonSummaryCards" class="cards"></div>
+
+    <div class="grid-2" style="margin-bottom:16px">
+      <div class="panel" style="margin-bottom:0">
+        <div class="panel-header">
+          <h2>Resumo por Andar</h2>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Andar</th>
+                <th>Corridas</th>
+                <th>Taxa S+</th>
+                <th>Tempo Médio</th>
+                <th>Ouro Médio</th>
+                <th>XP Médio</th>
+              </tr>
+            </thead>
+            <tbody id="dungeonFloorBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-bottom:0">
+        <div class="panel-header">
+          <h2>Drops Acumulados nos Baús</h2>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Item</th>
+                <th>Total</th>
+                <th>Média / Corrida</th>
+              </tr>
+            </thead>
+            <tbody id="dungeonDropsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <h2>Taxa de Volta de Chave por Andar (Catacumbas & Kuudra)</h2>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Andar</th>
+              <th>Corridas</th>
+              <th>Chaves Devolvidas</th>
+              <th>Chaves Gastas (Líquido)</th>
+              <th>Taxa de Volta</th>
+            </tr>
+          </thead>
+          <tbody id="dungeonKeyReturnBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-bottom:16px">
+      <div class="panel" style="margin-bottom:0">
+        <div class="panel-header">
+          <h2>Drops por Andar — Catacumbas Padrão</h2>
+        </div>
+        <div id="dropsByFloorCata" class="scroll"></div>
+      </div>
+
+      <div class="panel" style="margin-bottom:0">
+        <div class="panel-header">
+          <h2>Drops por Andar — Kuudra</h2>
+        </div>
+        <div id="dropsByFloorKuudra" class="scroll"></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <h2>Evolução do Tempo de Conclusão (Últimas Corridas)</h2>
+        <span id="dungeonChartTrend" class="muted"></span>
+      </div>
+      <div id="dungeonTimeChart" style="width:100%;min-height:170px"></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <h2>Últimas Corridas & Alertas</h2>
+        <select id="dungeonRunsFilter">
+          <option value="smart" selected>Últimas 3 + Alertas (nota &lt; S+ ou mortes)</option>
+          <option value="alerts">Apenas Alertas (nota &lt; S+ / derrotas / mortes)</option>
+          <option value="all">Todas as corridas</option>
+        </select>
+      </div>
+      <div id="dungeonRunsList"></div>
+    </div>
+  </section>
+
+  <!-- ABA 1B: COMBATE & ARMAS -->
+  <section id="tab-combat" class="tab-content hidden">
+    <div class="panel">
+      <div class="panel-header">
+        <h2>Comparativo Real de Dano por Arma e Área</h2>
+        <div class="controls">
+          <select id="combatWindow">
+            <option value="15">Últimos 15 min</option>
+            <option value="60">Última 1 hora</option>
+            <option value="1440">Últimas 24h</option>
+            <option value="all" selected>Todo histórico</option>
+          </select>
+          <select id="combatArea">
+            <option value="">Todas as áreas</option>
+          </select>
+        </div>
+      </div>
+      <div class="muted" style="margin-bottom:10px">
+        Basta equipar cada arma e bater por 1–2 min na área desejada (End, Tumba, Masmorra, Dragão) que o painel compara automaticamente o dano médio, crítico e taxa de crítico real de cada uma.
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Área</th>
+              <th>Arma</th>
+              <th>Golpes</th>
+              <th>Dano Médio / Golpe</th>
+              <th>Normal (Média)</th>
+              <th>Crítico (Média / Máx)</th>
+              <th>Taxa Crít.</th>
+              <th>Comparativo</th>
+            </tr>
+          </thead>
+          <tbody id="combatBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ABA 2: MEU ESTADO & ESTOQUE -->
+  <section id="tab-state" class="tab-content hidden">
+    <div class="panel" style="margin-bottom:14px">
+      <div class="panel-header">
+        <h2>🎲 RNG Meter</h2>
+        <select id="rngFilter" onchange="renderRngMeters()">
+          <option value="active">Ativos / Com Alvo</option>
+          <option value="kuudra">Kuudra (A1–A5)</option>
+          <option value="catacumbas">Catacumbas</option>
+          <option value="slayer">Slayers</option>
+          <option value="all">Todos</option>
+        </select>
+      </div>
+      <div id="rngGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px">
+        <div class="muted">Carregando RNG Meter...</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel">
+        <div class="panel-header">
+          <h2>Equipamentos & Forja</h2>
+        </div>
+        <div id="equipSummary" class="muted">Carregando...</div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <h2>Estoque Consolidado (Mochila + Baús)</h2>
+          <input id="invSearch" type="search" placeholder="Buscar item ou baú..." />
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Item</th>
+                <th>Total</th>
+                <th>Onde está guardado</th>
+              </tr>
+            </thead>
+            <tbody id="invBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <script>
+    const fmt = (n) => (n == null ? '—' : Number(n).toLocaleString('pt-BR'));
+    const fmtCompact = (n) => {
+      if (n == null) return '—';
+      if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+      if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+      if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+      return Number(n).toLocaleString('pt-BR');
+    };
+
+    const AREA_LABELS = {
+      floresta: 'Floresta',
+      fazenda: 'Fazenda',
+      celeiro: 'Celeiro',
+      tumba: 'Tumba Ardente',
+      mina: 'Mina',
+      lago: 'Lago',
+      lava: 'Lago de Lava',
+      end: 'The End',
+      nether: 'Nether',
+      masmorra: 'Masmorra',
+      catacumbas: 'Catacumbas',
+      kuudra: 'Kuudra',
+      galatea: 'Galatea',
+      ilha: 'Sua Ilha'
+    };
+
+    const SKILL_LABELS = {
+      combate: 'Combate',
+      mineracao: 'Mineração',
+      domesticacao: 'Domesticação',
+      pesca: 'Pesca',
+      cultivo: 'Cultivo',
+      encantamento: 'Encantamento',
+      carpintaria: 'Carpintaria',
+      alquimia: 'Alquimia',
+      lenhador: 'Lenhador',
+      caca: 'Caça',
+      social: 'Social'
+    };
+
+    const CAMADA_LABELS = {
+      anas_reais: 'Depósito de Ouro',
+      anas_diamante: 'Depósito de Diamante',
+      anas_redstone: 'Depósito de Redstone',
+      anas_ferro: 'Depósito de Ferro',
+      anas_carvao: 'Depósito de Carvão',
+      anas_cobre: 'Depósito de Cobre',
+      anas: 'Minas Anãs',
+      cristais_goblin: 'Reduto dos Goblins',
+      cristais_selva: 'Selva',
+      cristais_mithril: 'Depósitos de Mithril',
+      cristais_precursor: 'Ruínas Precursoras',
+      cristais_magma: 'Campos de Magma',
+      diamante: 'Reserva de Diamante',
+      obsidiana: 'Santuário de Obsidiana',
+      lapis: 'Pedreira de Lápis',
+      polvora: 'Minas de Pólvora'
+    };
+
+    const BOSQUE_LABELS = {
+      oak: 'Carvalho',
+      birch: 'Bétula',
+      spruce: 'Abeto',
+      dark_oak: 'Carvalho Escuro',
+      acacia: 'Acácia',
+      jungle: 'Selva'
+    };
+
+    const labelArea = (a, camada) => {
+      const base = AREA_LABELS[a] || (a ? a.replace(/_/g, ' ') : '—');
+      if (camada) {
+        return `${base} · ${CAMADA_LABELS[camada] || camada.replace(/_/g, ' ')}`;
+      }
+      return base;
+    };
+    const labelSkill = (s) => SKILL_LABELS[s] || s;
+    const labelLocation = (loc) => {
+      if (loc === 'mochila') return 'Mochila';
+      if (loc === 'saco') return 'Saco';
+      if (loc === 'ender') return 'Baú do End';
+      if (loc === 'acessorios') return 'Acessórios';
+      if (loc === 'fazenda:colheita') return 'Baú da Colheita';
+      if (loc === 'fazenda:criador') return 'Baú de Ração';
+      if (loc.startsWith('bau:')) return `Baú (${loc.slice(4)})`;
+      return loc;
+    };
+
+    // Navegação por abas
+    let activeTab = 'farm';
+    let currentPlayerId = localStorage.getItem('selectedPlayerId') || '';
+
+    async function ensurePlayersLoaded() {
+      const sel = document.getElementById('playerSelect');
+      try {
+        const { players } = await fetch('/api/players').then((r) => r.json());
+        if (!players || !players.length) return;
+        if (!currentPlayerId || !players.some((p) => p.player_id === currentPlayerId)) {
+          currentPlayerId = players[0].player_id;
+          localStorage.setItem('selectedPlayerId', currentPlayerId);
+        }
+        sel.innerHTML = players
+          .map((p) => {
+            const areaLbl = p.last_area ? ` (${AREA_LABELS[p.last_area] || p.last_area})` : '';
+            return `<option value="${p.player_id}" ${p.player_id === currentPlayerId ? 'selected' : ''}>${p.name}${areaLbl}</option>`;
+          })
+          .join('');
+      } catch {}
+    }
+
+    document.querySelectorAll('.tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeTab = btn.dataset.tab;
+        document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.tab-content').forEach((sec) => {
+          sec.classList.toggle('hidden', sec.id !== `tab-${activeTab}`);
+        });
+        refreshAll();
+      });
+    });
+
+    async function loadHeader() {
+      await ensurePlayersLoaded();
+      const [cur, sum] = await Promise.all([
+        fetch(`/api/metrics/current?playerId=${encodeURIComponent(currentPlayerId)}`).then((r) => r.json()),
+        fetch('/api/summary').then((r) => r.json())
+      ]);
+
+      if (cur.available) {
+        let areaText = labelArea(cur.area);
+        if (cur.area === 'mina' && cur.camada) {
+          areaText = labelArea(cur.area, cur.camada);
+        } else if (cur.area === 'floresta' && cur.bosque) {
+          areaText = `${labelArea(cur.area)} · ${BOSQUE_LABELS[cur.bosque] || cur.bosque}`;
+        }
+        document.getElementById('curArea').textContent = areaText;
+        document.getElementById('curGold').textContent = `${fmtCompact(cur.ouro)} / ${fmtCompact(cur.banco?.saldo)}`;
+        document.getElementById('curStats').textContent = `MF ${cur.magicFind ?? '—'} • Vel ${cur.velocidade ?? '—'}`;
+        if (cur.fuel) {
+          const f = cur.fuel;
+          const horasTxt = f.totalHoursLeft != null ? `~${f.totalHoursLeft}h` : fmtCompact(f.totalFuel);
+          document.getElementById('curFuel').textContent = horasTxt;
+          const parts = [];
+          if (f.mochilaOil) parts.push(`${f.mochilaOil} Barril`);
+          if (f.mochilaBio) parts.push(`${f.mochilaBio} Bio`);
+          const burnTxt = f.burnPerMin ? ` • ${f.burnPerMin}/min` : '';
+          document.getElementById('curFuelSub').textContent =
+            `Tanque ${fmtCompact(f.tankCurrent)}/${fmtCompact(f.tankCap)}` +
+            (parts.length ? ` • ${parts.join(' + ')}` : '') +
+            burnTxt;
+        }
+        if (cur.kuudraKeys) renderKuudraKeys(cur.kuudraKeys);
+        renderEquipAndForja(cur);
+        document.getElementById('curCounts').textContent = `Nv. ${fmt(cur.nivel)} • PM ${fmt(cur.poderMagico)}`;
+      }
+      document.getElementById('statusText').textContent = `Atualizado às ${new Date().toLocaleTimeString('pt-BR')}`;
+    }
+
+    function renderKuudraKeys(k) {
+      const s = k.stock || {};
+      document.getElementById('kuudraStockBar').innerHTML = `
+        <span>Chaves Catacumbas: <strong style="color:#4ade80">${fmt(s.chave_catacumbas || 0)}</strong></span>
+        <span>Essência: <strong>${fmt(s.essencia_carmesim)}</strong></span>
+        <span>Dentes: <strong>${fmt(s.dente_kuudra)}</strong></span>
+        <span>Magma Enc.: <strong>${fmt(s.ench_magma_cream)}</strong></span>
+        <span>Blaze Enc.: <strong>${fmt(s.ench_blaze_rod)}</strong></span>
+      `;
+
+      document.getElementById('kuudraGrid').innerHTML = (k.tiers || [])
+        .map((t) => {
+          const canCraft = t.craftable > 0;
+          const ownedTxt = t.owned > 0 ? ` <span class="tag green">+${t.owned} pronta${t.owned > 1 ? 's' : ''}</span>` : '';
+          const missTxt = t.missingForNext
+            ? `Falta ${fmt(t.missingForNext.missing)} ${t.missingForNext.label.replace('Creme de Magma Enc.', 'Magma').replace('Essência Carmesim', 'Essência').replace('Dente do Kuudra', 'Dente').replace('Vara de Blaze Enc.', 'Blaze')}`
+            : '';
+          return `
+            <div class="kuudra-tier ${canCraft ? 'can-craft' : ''}">
+              <div>
+                <div class="muted" style="font-size:11px">Andar ${t.tier} · <strong>${t.name}</strong></div>
+                <div class="kuudra-num ${canCraft ? '' : 'zero'}">${fmt(t.craftable)}<span style="font-size:11px;font-weight:500;color:#9ca3af"> chaves</span></div>
+                <div style="min-height:16px">${ownedTxt}</div>
+              </div>
+              <div>
+                <div class="prog-wrap"><div class="prog-fill ${canCraft ? 'prog-ok' : 'prog-mid'}" style="width:${t.nextProgressPct}%"></div></div>
+                <div class="prog-label" style="font-size:10px">${missTxt}</div>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    function renderEquipAndForja(cur) {
+      const eq = cur.equipamento || {};
+      const now = Date.now();
+      const forjaHtml = (cur.forja || []).length
+        ? cur.forja.map((f) => {
+            const remMs = Math.max(0, (f.fim || 0) - now);
+            const remMin = Math.ceil(remMs / 60000);
+            return `<li title="${f.id}"><strong>${f.name_pt || f.id}</strong> — ${remMs === 0 ? '<strong style="color:#4ade80">Pronto!</strong>' : `${remMin} min restantes`}</li>`;
+          }).join('')
+        : '<li>Nenhum item na forja</li>';
+
+      const habHtml = Object.entries(cur.habilidades || {})
+        .sort((a, b) => b[1] - a[1])
+        .map(([k, v]) => `<tr><td>${labelSkill(k)}</td><td>${fmtCompact(Math.round(v))} XP</td></tr>`)
+        .join('');
+
+      document.getElementById('equipSummary').innerHTML = `
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px;color:#e5e7eb">
+          <div title="${eq.espada || ''}"><span class="muted">Espada:</span> <strong>${eq.espadaNome || eq.espada || '—'}</strong></div>
+          <div title="${eq.picareta || ''}"><span class="muted">Picareta:</span> <strong>${eq.picaretaNome || eq.picareta || '—'}</strong></div>
+          <div title="${eq.machado || ''}"><span class="muted">Machado:</span> <strong>${eq.machadoNome || eq.machado || '—'}</strong></div>
+          <div title="${eq.enxada || ''}"><span class="muted">Enxada:</span> <strong>${eq.enxadaNome || eq.enxada || '—'}</strong></div>
+          <div title="${eq.pet || ''}"><span class="muted">Pet:</span> <strong>${eq.petNome || eq.pet || '—'}</strong></div>
+          <div><span class="muted">Minions:</span> <strong>${cur.minionsCount}/${cur.slotsMinion}</strong></div>
+        </div>
+        <h3 style="font-size:13px;margin:10px 0 6px;color:#fff">Forja Ativa</h3>
+        <ul style="margin:0 0 12px;padding-left:18px;color:#cbd5e1">${forjaHtml}</ul>
+        <h3 style="font-size:13px;margin:10px 0 6px;color:#fff">Habilidades (XP Total)</h3>
+        <table><tbody>${habHtml}</tbody></table>
+      `;
+      window.__LAST_RNG_METERS__ = cur.rngMeters || [];
+      renderRngMeters();
+    }
+
+    function renderRngMeters() {
+      const box = document.getElementById('rngGrid');
+      if (!box) return;
+      const flt = document.getElementById('rngFilter')?.value || 'active';
+      const all = window.__LAST_RNG_METERS__ || [];
+      const list = all.filter((m) => {
+        if (flt === 'active') return Boolean(m.alvoId) || (m.pct || 0) > 0;
+        if (flt === 'all') return true;
+        return m.category === flt;
+      });
+      if (!list.length) {
+        box.innerHTML = '<div class="muted">Nenhum RNG Meter encontrado neste filtro.</div>';
+        return;
+      }
+      box.innerHTML = list.map((m) => {
+        const pct = Math.min(100, Number(m.pct || 0));
+        const barCls = pct >= 100 ? 'prog-ok' : pct >= 35 ? 'prog-mid' : 'prog-low';
+        const alvoTxt = m.alvoName ? `<strong style="color:#c4b5fd">${m.alvoName}</strong>` : '<span class="muted">Sem alvo definido</span>';
+        return `
+          <div style="background:#0f172a;border:1px solid ${pct >= 100 ? '#22c55e' : '#1e293b'};border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:6px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+              <strong style="font-size:12px;color:#f8fafc">${m.label}</strong>
+              <span style="font-size:12px;font-weight:700;color:${pct >= 100 ? '#4ade80' : '#38bdf8'}">${pct.toFixed(2)}%</span>
+            </div>
+            <div style="font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${m.alvoId || ''}">🎯 ${alvoTxt}</div>
+            <div class="prog-wrap"><div class="prog-fill ${barCls}" style="width:${Math.max(pct, pct > 0 ? 2 : 0)}%"></div></div>
+          </div>`;
+      }).join('');
+    }
+
+    async function loadFarm() {
+      const mode = document.getElementById('farmMode').value;
+      const win = document.getElementById('farmWindow').value;
+      const areaSelect = document.getElementById('farmArea');
+      const selectedArea = areaSelect.value;
+
+      const data = await fetch(
+        `/api/metrics/farm?mode=${encodeURIComponent(mode)}&windowMin=${encodeURIComponent(win)}&area=${encodeURIComponent(selectedArea)}&playerId=${encodeURIComponent(currentPlayerId)}`
+      ).then((r) => r.json());
+
+      // Reconstrói opções de área conforme o modo selecionado
+      areaSelect.innerHTML = '<option value="">Todas as áreas</option>';
+      for (const a of data.areas || []) {
+        if (!a.area) continue;
+        const opt = document.createElement('option');
+        opt.value = a.area;
+        const text = a.camada
+          ? labelArea(a.labelArea || 'mina', a.camada)
+          : labelArea(a.labelArea || a.area);
+        opt.textContent = mode === 'exact' ? `${text} (${(a.events / 60).toFixed(1)} min)` : `${text} (${a.events})`;
+        if (a.area === selectedArea) opt.selected = true;
+        areaSelect.appendChild(opt);
+      }
+
+      // Renderiza cards comparativos por local/camada (no modo exato) com barra de confiabilidade (meta: 10 min)
+      const segBox = document.getElementById('farmSegments');
+      if (mode === 'exact' && (data.segments || []).length) {
+        const TARGET_SEC = 600; // 10 minutos para comparativo confiável
+        segBox.innerHTML = data.segments
+          .slice(0, 6)
+          .map((s) => {
+            const pct = Math.min(100, Math.round((s.sampleSeconds / TARGET_SEC) * 100));
+            const remMin = Math.max(0, (TARGET_SEC - s.sampleSeconds) / 60);
+            const barClass = pct >= 100 ? 'prog-ok' : pct >= 40 ? 'prog-mid' : 'prog-low';
+            const statusLbl =
+              pct >= 100
+                ? '<span style="color:#4ade80">Comparativo confiável ✓</span>'
+                : `Falta <strong>${remMin.toFixed(1)} min</strong> p/ comparativo confiável (10 min)`;
+            return `
+            <div class="card">
+              <div class="card-label">${labelArea(s.area, s.camada)} <span class="muted">(${(s.sampleSeconds / 60).toFixed(1)} min)</span></div>
+              <div class="card-value gold">${s.estimatedGoldPerHour ? fmtCompact(s.estimatedGoldPerHour) + '/h' : '—'}</div>
+              <div class="muted" style="margin-top:4px">8h: <strong>${s.estimatedGoldPerHour ? fmtCompact(s.estimatedGoldPerHour * 8) : '—'}</strong> • ${fmtCompact(s.xpPerHour)} XP/h</div>
+              <div class="prog-wrap"><div class="prog-fill ${barClass}" style="width:${pct}%"></div></div>
+              <div class="prog-label">${statusLbl}</div>
+            </div>`;
+          })
+          .join('');
+      } else {
+        segBox.innerHTML = '';
+      }
+
+      const mins = (data.elapsedSeconds / 60).toFixed(1);
+      document.getElementById('farmElapsed').textContent =
+        `${mode === 'exact' ? `${fmt(data.snapshotCount)} snapshots` : `${fmt(data.eventCount)} eventos`} • amostra: ${mins} min • ${fmtCompact(data.xpPerHour)} XP/h`;
+
+      const tbody = document.getElementById('farmBody');
+      if (!data.items.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="muted">Nenhum dado de farm nesta janela de tempo ainda.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = data.items
+        .map(
+          (it) => {
+            const sampleMin = ((it.sampleSeconds || 0) / 60).toFixed(1);
+            const qtyLabel = it.qtyUnit ? `${fmt(it.totalQty)} ${it.qtyUnit}` : fmt(it.totalQty);
+            const per1hLabel = it.perHourUnit ? `${fmt(it.perHour)} ${it.perHourUnit}` : `${fmt(it.perHour)}/h`;
+            const per8hLabel = it.per8HoursUnit ? `${fmt(it.per8Hours)} ${it.per8HoursUnit}` : fmt(it.per8Hours);
+            const subUnit = it.enchUnit || 'Enc.';
+            const ench1h = it.enchPerHour != null ? `${fmt(it.enchPerHour)} ${subUnit}` : '';
+            const ench8h = it.enchPer8Hours != null ? `${fmt(it.enchPer8Hours)} ${subUnit}` : '';
+            const priceLabel = it.unitPrice ? `${fmtCompact(it.unitPrice)} <span class="muted">(${it.priceSource || ''})</span>` : '—';
+            return `
+          <tr>
+            <td><span class="tag green">${labelArea(it.area, it.camada)}</span></td>
+            <td title="${it.item_id}"><strong>${it.name_pt || it.item_id}</strong></td>
+            <td><strong>${qtyLabel}</strong> <span class="muted">(${sampleMin} min)</span></td>
+            <td><strong style="color:#38bdf8">${per1hLabel}</strong><div class="muted">≈ ${ench1h}/h</div></td>
+            <td><strong>${per8hLabel}</strong><div class="muted">≈ ${ench8h}</div></td>
+            <td>${priceLabel}</td>
+            <td style="color:#facc15;font-weight:700">${it.estimatedGoldPerHour ? fmtCompact(it.estimatedGoldPerHour) + '/h' : '—'}</td>
+          </tr>`;
+          }
+        )
+        .join('');
+    }
+
+    function fmtDuration(sec) {
+      if (sec == null) return '—';
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return `${m}m ${String(s).padStart(2, '0')}s`;
+    }
+
+    function renderDungeonTimeChart(runs) {
+      const box = document.getElementById('dungeonTimeChart');
+      const trendEl = document.getElementById('dungeonChartTrend');
+      const timed = (runs || []).filter((r) => r.tempo_ms > 0).slice(0, 25).reverse();
+
+      if (!timed.length) {
+        box.innerHTML = '<div class="muted">Aguardando corridas finalizadas com tempo registrado...</div>';
+        trendEl.textContent = '';
+        return;
+      }
+
+      const secs = timed.map((r) => Math.round(r.tempo_ms / 1000));
+      const minS = Math.min(...secs);
+      const maxS = Math.max(...secs);
+      const avgS = Math.round(secs.reduce((a, b) => a + b, 0) / secs.length);
+      const bestS = minS;
+
+      // Tendência: compara últimas 3 runs com a média geral
+      let trendTxt = `Recorde (PB): ${fmtDuration(bestS)} • Média: ${fmtDuration(avgS)}`;
+      if (secs.length >= 4) {
+        const last3Avg = secs.slice(-3).reduce((a, b) => a + b, 0) / 3;
+        const diff = Math.round(last3Avg - avgS);
+        if (diff <= -3) trendTxt += ` • Tendência: 🟢 ${Math.abs(diff)}s mais rápido`;
+        else if (diff >= 3) trendTxt += ` • Tendência: 🔴 +${diff}s mais lento`;
+        else trendTxt += ' • Tendência: 🔵 Estável';
+      }
+      trendEl.textContent = trendTxt;
+
+      const W = 760, H = 175, padL = 52, padR = 20, padT = 18, padB = 26;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const yMin = Math.max(0, Math.floor(minS * 0.85));
+      const yMax = Math.max(yMin + 10, Math.ceil(maxS * 1.12));
+
+      const xOf = (idx) => (timed.length === 1 ? padL + plotW / 2 : padL + (idx / (timed.length - 1)) * plotW);
+      const yOf = (val) => padT + plotH - ((val - yMin) / (yMax - yMin)) * plotH;
+
+      const pts = timed.map((r, i) => `${xOf(i).toFixed(1)},${yOf(secs[i]).toFixed(1)}`).join(' ');
+      const avgY = yOf(avgS).toFixed(1);
+
+      const circles = timed
+        .map((r, i) => {
+          const cx = xOf(i).toFixed(1);
+          const cy = yOf(secs[i]).toFixed(1);
+          const color = !r.ok ? '#ef4444' : r.nota === 'S+' ? '#facc15' : r.nota === 'S' ? '#4ade80' : '#38bdf8';
+          const dt = new Date(r.finished_at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+          return `<circle cx="${cx}" cy="${cy}" r="5" fill="${color}" stroke="#0b1120" stroke-width="1.5">
+            <title>${r.floorLabel} • Nota ${r.nota} • ${fmtDuration(secs[i])} • Mortes: ${r.mortes} (${dt})</title>
+          </circle>`;
+        })
+        .join('');
+
+      box.innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:175px;display:block">
+          <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="#334155" stroke-width="1" />
+          <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="#334155" stroke-width="1" />
+          <line x1="${padL}" y1="${avgY}" x2="${W - padR}" y2="${avgY}" stroke="#64748b" stroke-dasharray="4 4" stroke-width="1" />
+          <text x="${padL - 6}" y="${padT + 4}" fill="#9ca3af" font-size="10" text-anchor="end">${fmtDuration(yMax)}</text>
+          <text x="${padL - 6}" y="${avgY}" fill="#cbd5e1" font-size="10" text-anchor="end">Méd ${fmtDuration(avgS)}</text>
+          <text x="${padL - 6}" y="${H - padB}" fill="#9ca3af" font-size="10" text-anchor="end">${fmtDuration(yMin)}</text>
+          ${timed.length > 1 ? `<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${pts}" />` : ''}
+          ${circles}
+          <text x="${padL}" y="${H - 6}" fill="#9ca3af" font-size="10">Mais antiga</text>
+          <text x="${W - padR}" y="${H - 6}" fill="#9ca3af" font-size="10" text-anchor="end">Mais recente (🟡 S+ • 🟢 S • 🔵 A • 🔴 Derrota)</text>
+        </svg>
+      `;
+    }
+
+    async function loadDungeons() {
+      const type = document.getElementById('dungeonType').value;
+      const periodMode = document.getElementById('dungeonPeriodMode').value;
+      const runsFilter = document.getElementById('dungeonRunsFilter').value;
+      let savedSince = Number(localStorage.getItem('dungeonSessionSince') || 0);
+      if (periodMode === 'session' && savedSince <= 0) {
+        savedSince = Date.now();
+        localStorage.setItem('dungeonSessionSince', String(savedSince));
+      }
+      const since = periodMode === 'session' && savedSince > 0 ? savedSince : 0;
+
+      const infoEl = document.getElementById('dungeonSessionInfo');
+      if (periodMode === 'session' && savedSince > 0) {
+        infoEl.textContent = `Sessão iniciada em ${new Date(savedSince).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`;
+      } else {
+        infoEl.textContent = 'Exibindo todo o histórico salvo';
+      }
+
+      const data = await fetch(
+        `/api/metrics/dungeons?type=${encodeURIComponent(type)}&since=${encodeURIComponent(since)}&limit=50&playerId=${encodeURIComponent(currentPlayerId)}`
+      ).then((r) => r.json());
+
+      const gradesTxt = Object.entries(data.gradeCounts || {})
+        .sort((a, b) => b[1] - a[1])
+        .map(([g, c]) => `${g}: ${c}`)
+        .join(' • ') || '—';
+
+      const runsPerHour = data.avgTimeSec ? (3600 / data.avgTimeSec).toFixed(1) : null;
+      const zeroDeathRuns = (data.runs || []).filter((r) => r.ok && r.mortes === 0).length;
+      const cleanRate = data.totalRuns ? Math.round((zeroDeathRuns / data.totalRuns) * 100) : 0;
+      const rt = data.rareTracker || {};
+      const netGoldColor = (data.netGold || 0) >= 0 ? '#4ade80' : '#f87171';
+      const netGoldSign = (data.netGold || 0) >= 0 ? '+' : '-';
+      const totalHistLabel = since > 0 ? ` • Total histórico: <strong>${fmt(data.allTimeTotalRuns || 0)}</strong>` : '';
+
+      document.getElementById('dungeonSummaryCards').innerHTML = `
+        <div class="card">
+          <div class="card-label">${since > 0 ? 'Corridas na Sessão' : 'Corridas Totais'} (${cleanRate}% sem mortes)</div>
+          <div class="card-value">${fmt(data.totalRuns)} <span class="muted" style="font-size:13px">(${data.winRate}% vitórias)</span></div>
+          <div class="muted" style="margin-top:3px">Notas: ${gradesTxt}${totalHistLabel}</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Tempo Médio / Ritmo</div>
+          <div class="card-value">${fmtDuration(data.avgTimeSec)}</div>
+          <div class="muted" style="margin-top:3px">${runsPerHour ? `~${runsPerHour} corridas/h` : '—'} • +${fmtCompact(data.totalXp)} XP</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Ouro Líquido</div>
+          <div class="card-value" style="color:${netGoldColor};font-size:18px">${netGoldSign}${fmtCompact(Math.abs(data.netGold || 0))} ouro</div>
+          <div class="muted" style="margin-top:3px">Baús: ${fmtCompact(data.totalGold)} • Entradas: ${fmtCompact(data.totalEntryGold || 0)}</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Peças Raras & Seca Atual</div>
+          <div class="card-value gold" style="font-size:18px">${fmt(rt.totalRareDrops || 0)} drop${(rt.totalRareDrops || 0) === 1 ? '' : 's'}</div>
+          <div class="muted" style="margin-top:3px">${rt.lastRareDrop ? `Último: <strong>${rt.lastRareDrop.name_pt}</strong> (${rt.runsSinceLastRare} runs atrás)` : `Seca atual: ${fmt(rt.runsSinceLastRare || 0)} corridas`}</div>
+        </div>
+      `;
+
+      renderDungeonTimeChart(data.runs || []);
+
+      const keyRetBody = document.getElementById('dungeonKeyReturnBody');
+      const floorsForKeys = data.byFloor || [];
+      keyRetBody.innerHTML = floorsForKeys.length
+        ? floorsForKeys
+            .map(
+              (f) => `
+              <tr>
+                <td><span class="tag ${f.isKuudra ? '' : 'green'}">${f.label}</span></td>
+                <td><strong>${fmt(f.runs)}</strong></td>
+                <td style="color:#4ade80;font-weight:700">${fmt(f.keysReturned || 0)}</td>
+                <td>${fmt(f.netKeysSpent ?? Math.max(0, f.runs - (f.keysReturned || 0)))}</td>
+                <td style="min-width:140px">
+                  <strong style="color:#facc15">${f.keyReturnRate ?? 0}%</strong>
+                  <div class="prog-wrap"><div class="prog-fill prog-ok" style="width:${Math.min(100, f.keyReturnRate || 0)}%"></div></div>
+                </td>
+              </tr>`
+            )
+            .join('')
+        : '<tr><td colspan="5" class="muted">Nenhuma corrida registrada ainda.</td></tr>';
+
+      const floorBody = document.getElementById('dungeonFloorBody');
+      floorBody.innerHTML = (data.byFloor || []).length
+        ? data.byFloor
+            .map(
+              (f) => `
+              <tr>
+                <td><span class="tag ${f.isKuudra ? '' : 'green'}">${f.label}</span></td>
+                <td><strong>${fmt(f.runs)}</strong></td>
+                <td style="color:#4ade80;font-weight:700">${f.sPlusRate}%</td>
+                <td>${fmtDuration(f.avgTimeSec)}</td>
+                <td style="color:#facc15">${fmtCompact(f.avgGold)}</td>
+                <td>${fmtCompact(f.avgXp)}</td>
+              </tr>`
+            )
+            .join('')
+        : '<tr><td colspan="6" class="muted">Nenhuma corrida registrada ainda.</td></tr>';
+
+      const dropsBody = document.getElementById('dungeonDropsBody');
+      dropsBody.innerHTML = (data.dropsSummary || []).length
+        ? data.dropsSummary
+            .map(
+              (d) => `
+              <tr>
+                <td title="${d.item_id}"><strong>${d.name_pt}</strong></td>
+                <td><strong>${fmt(d.total)}</strong></td>
+                <td class="muted">${fmt(d.avgPerRun)} / corrida</td>
+              </tr>`
+            )
+            .join('')
+        : '<tr><td colspan="3" class="muted">Nenhum drop registrado ainda.</td></tr>';
+
+      const renderFloorDropsList = (floors, emptyMsg) => {
+        if (!floors.length) return `<div class="muted">${emptyMsg}</div>`;
+        return floors
+          .map((fl) => {
+            const rowsHtml = (fl.drops || []).length
+              ? fl.drops
+                  .map(
+                    (d) => `
+                    <tr>
+                      <td title="${d.item_id}">
+                        <strong style="${d.isRare ? 'color:#facc15' : ''}">${d.isRare ? '★ ' : ''}${d.name_pt}</strong>
+                      </td>
+                      <td><strong>${fmt(d.total)}</strong></td>
+                      <td class="muted">${fmt(d.avgPerRun)}/run</td>
+                      <td><span class="tag ${d.isRare ? 'green' : ''}">${d.dropRatePct}%</span></td>
+                    </tr>`
+                  )
+                  .join('')
+              : '<tr><td colspan="4" class="muted">Sem itens dropados ainda.</td></tr>';
+            return `
+              <div class="card" style="margin-bottom:10px;padding:10px 12px">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+                  <span class="tag ${fl.isKuudra ? '' : 'green'}">${fl.label}</span>
+                  <span class="muted">${fmt(fl.runs)} corrida${fl.runs === 1 ? '' : 's'} • S+: ${fl.sPlusRate}%</span>
+                </div>
+                <table>
+                  <thead><tr><th>Item</th><th>Total</th><th>Média</th><th>% Runs</th></tr></thead>
+                  <tbody>${rowsHtml}</tbody>
+                </table>
+              </div>`;
+          })
+          .join('');
+      };
+
+      const cataFloors = (data.byFloor || []).filter((f) => !f.isKuudra);
+      const kuudraFloors = (data.byFloor || []).filter((f) => f.isKuudra);
+      document.getElementById('dropsByFloorCata').innerHTML = renderFloorDropsList(
+        cataFloors,
+        'Nenhuma corrida de Catacumbas padrão registrada ainda.'
+      );
+      document.getElementById('dropsByFloorKuudra').innerHTML = renderFloorDropsList(
+        kuudraFloors,
+        'Nenhuma corrida de Kuudra registrada ainda.'
+      );
+
+      const runsBox = document.getElementById('dungeonRunsList');
+      const allRuns = data.runs || [];
+      const isAlert = (r) => !r.ok || r.mortes > 0 || (r.nota && r.nota !== 'S+');
+
+      let visibleRuns = allRuns;
+      if (runsFilter === 'smart') {
+        const last3 = allRuns.slice(0, 3);
+        const last3Ids = new Set(last3.map((r) => r.corrida_id));
+        const extraAlerts = allRuns.filter((r) => !last3Ids.has(r.corrida_id) && isAlert(r)).slice(0, 5);
+        visibleRuns = [...last3, ...extraAlerts];
+      } else if (runsFilter === 'alerts') {
+        visibleRuns = allRuns.filter(isAlert).slice(0, 15);
+      }
+
+      if (!visibleRuns.length) {
+        runsBox.innerHTML =
+          runsFilter === 'alerts'
+            ? '<div class="muted" style="color:#4ade80">Nenhum alerta! Todas as corridas recentes foram S+ sem mortes. ✓</div>'
+            : '<div class="muted">Finalize uma corrida de Catacumbas ou Kuudra para ver a análise completa aqui.</div>';
+        return;
+      }
+
+      runsBox.innerHTML = visibleRuns
+        .map((r) => {
+          const alert = isAlert(r);
+          const gradeColor = !r.ok ? '#ef4444' : r.nota === 'S+' ? '#facc15' : r.nota === 'S' ? '#4ade80' : '#38bdf8';
+          const borderStyle = alert ? 'border-color:#b45309' : '';
+          const alertBadge = alert
+            ? `<span class="tag" style="background:#7c2d12;color:#fdba74;margin-left:6px">⚠️ ${!r.ok ? 'Derrota' : r.mortes > 0 ? `${r.mortes} morte(s)` : `Nota ${r.nota}`}</span>`
+            : '';
+          const timeStr = r.tempo_ms ? fmtDuration(Math.round(r.tempo_ms / 1000)) : '—';
+          const dtStr = new Date(r.finished_at).toLocaleString('pt-BR', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
+          const dropsHtml = r.drops.length
+            ? r.drops.map((d) => `<span class="tag" style="margin-right:4px">${d.name_pt} ×${fmt(d.qty)}</span>`).join('')
+            : '<span class="muted">Sem itens</span>';
+
+          const playersHtml = r.jogadores.length
+            ? `<table style="margin-top:8px">
+                <thead><tr><th>Jogador</th><th>Papel</th><th>Arma</th><th>Dano Total</th><th>% Grupo</th><th>Cura</th><th>Tankado</th><th>Mortes</th></tr></thead>
+                <tbody>
+                  ${r.jogadores
+                    .map(
+                      (j) => `
+                    <tr>
+                      <td><strong>${j.nick}</strong></td>
+                      <td><span class="tag">${j.papel || '—'}</span></td>
+                      <td class="muted">${j.espada || '—'}</td>
+                      <td style="color:#38bdf8;font-weight:700">${fmtCompact(j.dano)}</td>
+                      <td style="min-width:110px">
+                        <strong>${j.danoPct}%</strong>
+                        <div class="prog-wrap"><div class="prog-fill prog-mid" style="width:${j.danoPct}%"></div></div>
+                      </td>
+                      <td style="color:#4ade80">${j.cura ? fmtCompact(j.cura) : '—'}</td>
+                      <td>${j.tankado ? fmtCompact(j.tankado) : '—'}</td>
+                      <td style="color:${j.mortes > 0 ? '#f87171' : '#9ca3af'}">${j.mortes}</td>
+                    </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>`
+            : '';
+
+          return `
+            <div class="card" style="margin-bottom:12px;${borderStyle}">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+                <div>
+                  <span class="tag ${r.isKuudra ? '' : 'green'}">${r.floorLabel}</span>
+                  <strong style="margin-left:8px;font-size:15px;color:${gradeColor}">Nota ${r.nota}</strong>
+                  ${alertBadge}
+                  <span class="muted" style="margin-left:8px">${dtStr} • Duração: <strong>${timeStr}</strong> • Mortes: ${r.mortes}</span>
+                </div>
+                <div style="font-size:12px">
+                  <strong style="color:#facc15">+${fmtCompact(r.ouro)} ouro</strong> • <strong>+${fmtCompact(r.xp)} XP</strong>
+                </div>
+              </div>
+              <div style="margin-top:8px">${dropsHtml}</div>
+              ${playersHtml}
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    async function loadCombat() {
+      const win = document.getElementById('combatWindow').value;
+      const areaSelect = document.getElementById('combatArea');
+      const selectedArea = areaSelect.value;
+
+      const data = await fetch(
+        `/api/metrics/combat?windowMin=${encodeURIComponent(win)}&area=${encodeURIComponent(selectedArea)}&playerId=${encodeURIComponent(currentPlayerId)}`
+      ).then((r) => r.json());
+
+      areaSelect.innerHTML = '<option value="">Todas as áreas</option>';
+      for (const a of data.areas || []) {
+        if (!a.area) continue;
+        const opt = document.createElement('option');
+        opt.value = a.area;
+        opt.textContent = `${labelArea(a.area)} (${fmt(a.hits)} golpes)`;
+        if (a.area === selectedArea) opt.selected = true;
+        areaSelect.appendChild(opt);
+      }
+
+      const tbody = document.getElementById('combatBody');
+      if (!data.weapons || !data.weapons.length) {
+        tbody.innerHTML = '<tr><td colspan="8" class="muted">Nenhum golpe de combate registrado nesta janela ainda.</td></tr>';
+        return;
+      }
+
+      const TARGET_HITS = 50; // 50 golpes para estabilizar média de crítico
+      tbody.innerHTML = data.weapons
+        .map((w) => {
+          const pct = Math.min(100, Math.round((w.totalHits / TARGET_HITS) * 100));
+          const remHits = Math.max(0, TARGET_HITS - w.totalHits);
+          const barClass = pct >= 100 ? 'prog-ok' : pct >= 40 ? 'prog-mid' : 'prog-low';
+          const sampleLbl =
+            pct >= 100
+              ? '<span style="color:#4ade80">Confiável ✓</span>'
+              : `Faltam ${remHits} golpes`;
+          const badge = w.isBestInArea
+            ? `<span class="tag green">Melhor (${w.relativePct}%)</span>`
+            : `<span class="tag">${w.relativePct}%</span>`;
+          return `
+            <tr>
+              <td><span class="tag green">${labelArea(w.area)}</span></td>
+              <td title="${w.weapon_id}"><strong>${w.weapon_name}</strong></td>
+              <td style="min-width:120px">
+                <strong>${fmt(w.totalHits)}</strong>
+                <div class="prog-wrap"><div class="prog-fill ${barClass}" style="width:${pct}%"></div></div>
+                <div class="prog-label">${sampleLbl}</div>
+              </td>
+              <td style="color:#38bdf8;font-weight:700">${fmt(w.avgDamage)}</td>
+              <td>${w.avgNormal ? fmt(w.avgNormal) : '—'}</td>
+              <td><strong style="color:#facc15">${w.avgCrit ? fmt(w.avgCrit) : '—'}</strong> <span class="muted">/ máx ${fmt(w.maxCrit)}</span></td>
+              <td>${w.critRate}%</td>
+              <td>${badge}</td>
+            </tr>`;
+        })
+        .join('');
+    }
+
+    async function loadInventory() {
+      const q = document.getElementById('invSearch').value.trim();
+      const data = await fetch(
+        `/api/metrics/inventory?q=${encodeURIComponent(q)}&limit=150&playerId=${encodeURIComponent(currentPlayerId)}`
+      ).then((r) => r.json());
+      const tbody = document.getElementById('invBody');
+      if (!data.items.length) {
+        tbody.innerHTML = '<tr><td colspan="3" class="muted">Nenhum item encontrado.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = data.items
+        .map((it) => {
+          const locs = Object.entries(it.locations)
+            .map(([k, v]) => `${labelLocation(k)}: ${fmt(v)}`)
+            .join(' • ');
+          return `<tr><td title="${it.item_id}"><strong>${it.name_pt || it.item_id}</strong></td><td><strong>${fmt(it.total)}</strong></td><td class="muted">${locs}</td></tr>`;
+        })
+        .join('');
+    }
+
+    async function refreshAll() {
+      try {
+        await loadHeader();
+        if (activeTab === 'farm') await loadFarm();
+        if (activeTab === 'dungeons') await loadDungeons();
+        if (activeTab === 'combat') await loadCombat();
+        if (activeTab === 'state') await loadInventory();
+      } catch {
+        document.getElementById('statusText').textContent = 'Erro ao conectar ao servidor local';
+      }
+    }
+
+    document.getElementById('playerSelect').addEventListener('change', (e) => {
+      currentPlayerId = e.target.value;
+      localStorage.setItem('selectedPlayerId', currentPlayerId);
+      document.getElementById('farmArea').value = '';
+      document.getElementById('combatArea').value = '';
+      refreshAll();
+    });
+    document.getElementById('farmMode').addEventListener('change', () => {
+      document.getElementById('farmArea').value = '';
+      loadFarm();
+    });
+    document.getElementById('farmWindow').addEventListener('change', loadFarm);
+    document.getElementById('farmArea').addEventListener('change', loadFarm);
+    document.getElementById('dungeonType').addEventListener('change', loadDungeons);
+    document.getElementById('dungeonPeriodMode').addEventListener('change', loadDungeons);
+    document.getElementById('dungeonRunsFilter').addEventListener('change', loadDungeons);
+    document.getElementById('btnResetDungeonSession').addEventListener('click', () => {
+      localStorage.setItem('dungeonSessionSince', String(Date.now()));
+      document.getElementById('dungeonPeriodMode').value = 'session';
+      loadDungeons();
+    });
+    document.getElementById('combatWindow').addEventListener('change', loadCombat);
+    document.getElementById('combatArea').addEventListener('change', loadCombat);
+    document.getElementById('invSearch').addEventListener('input', loadInventory);
+
+    window.__DECK_HIDDEN__ = false;
+    window.__setDeckHidden = (hidden) => {
+      window.__DECK_HIDDEN__ = Boolean(hidden);
+      if (!hidden) refreshAll();
+    };
+
+    refreshAll();
+    setInterval(() => {
+      if (document.hidden || window.__DECK_HIDDEN__) return;
+      refreshAll();
+    }, 4000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && !window.__DECK_HIDDEN__) refreshAll();
+    });
+  </script>
+</body>
+</html>
