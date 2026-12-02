@@ -31,7 +31,7 @@ use wry::{
 };
 
 const HOOK_JS: &str = include_str!("../assets/hook.js");
-const APP_VERSION: &str = "v2.5";
+const APP_VERSION: &str = "v2.6";
 const TOPBAR_H: u32 = 44;
 const LEFT_W: u32 = 208;
 const RIGHT_W: u32 = 284;
@@ -48,7 +48,7 @@ const UNIFIED_BROWSER_ARGS: &str = concat!(
     "--disable-backgrounding-occluded-windows ",
     "--disable-features=CalculateNativeWinOcclusion,SpareRendererForSitePerProcess,BackForwardCache,AudioServiceOutOfProcess,StorageServiceOutOfProcess,msWebOOUI,msPdfOOUI,msSmartScreenProtection ",
     "--enable-features=NetworkServiceInProcess2 ",
-    "--js-flags=\"--max-old-space-size=128 --optimize-for-size --expose-gc\" ",
+    "--js-flags=\"--max-old-space-size=512 --optimize-for-size --expose-gc\" ",
     "--disk-cache-size=10485760 ",
     "--media-cache-size=1048576 ",
     "--disable-background-networking ",
@@ -188,6 +188,7 @@ fn effective_perf(g: &GlobalConfig, acc: &Account, _is_focused: bool, _app_hidde
 enum UserEvent {
     IpcFromShell(String),
     IpcFromGame { tab_id: String, msg: String },
+    ProcessFailed { tab_id: String, kind: i32 },
     TrayMenu(String),
     TgFeedback { ok: bool, msg: String, chat_id: Option<String> },
     Tick,
@@ -586,15 +587,26 @@ fn build_game_init_script(perf: EffectivePerf, capture_analyst: bool, account_na
     res3d: {res},
     staticMode: {st},
     zeroDPure: {zd},
-    normalPlay: {np}
+    normalPlay: {np},
+    muted: {mu}
   }};
 
   // 1. Anti-Hibernação Passiva (mantém cliente acordado em Foco, Grade e Bandeja)
   try {{
-    Object.defineProperty(document, 'visibilityState', {{ get: () => 'visible', configurable: true }});
-    Object.defineProperty(document, 'hidden', {{ get: () => false, configurable: true }});
-    document.addEventListener('visibilitychange', (e) => {{ e.stopImmediatePropagation(); }}, true);
-    window.addEventListener('blur', (e) => {{ e.stopImmediatePropagation(); }}, true);
+    const docProto = Document.prototype;
+    Object.defineProperty(docProto, 'visibilityState', {{ get: () => 'visible', configurable: true }});
+    Object.defineProperty(docProto, 'hidden', {{ get: () => false, configurable: true }});
+    docProto.hasFocus = function() {{ return true; }};
+    for (const evt of ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze']) {{
+      document.addEventListener(evt, (e) => {{ e.stopImmediatePropagation(); }}, true);
+      window.addEventListener(evt, (e) => {{ e.stopImmediatePropagation(); }}, true);
+    }}
+    // Bloqueia blur apenas em window/document para não atrapalhar caixas de texto/chat
+    const blockWinBlur = (e) => {{
+      if (e.target === window || e.target === document) e.stopImmediatePropagation();
+    }};
+    window.addEventListener('blur', blockWinBlur, true);
+    document.addEventListener('blur', blockWinBlur, true);
     if (navigator.locks && navigator.locks.request) {{
       navigator.locks.request('blockidle_deck_keep_awake', () => new Promise(() => {{}})).catch(() => {{}});
     }}
@@ -603,7 +615,7 @@ fn build_game_init_script(perf: EffectivePerf, capture_analyst: bool, account_na
   // 2. Resolução 3D Dinâmica Independente (144p..Nativo sem borrar menus HTML!)
   function calcDpr() {{
     if (cfg.normalPlay) return nativeDpr;
-    if (cfg.staticMode || cfg.zeroDPure) return 0.005;
+    if (cfg.zeroDPure) return 0.005;
     if (!cfg.res3d || cfg.res3d <= 0) return nativeDpr;
     const h = Math.max(window.innerHeight || 720, 200);
     return Math.max(0.12, Math.min(nativeDpr, cfg.res3d / h));
@@ -615,6 +627,91 @@ fn build_game_init_script(perf: EffectivePerf, capture_analyst: bool, account_na
       configurable: true
     }});
   }} catch {{}}
+
+  // 2b. Hook direto em window.__renderizador (Three.js do blockidle.io):
+  //     - Impede GRAF_LEVE do jogo de sobrescrever setPixelRatio(1) na Grade
+  //     - No Modo Estático, pula r.render() economizando ~100% da GPU enquanto o rAF limpa partículas sem vazar RAM!
+  let allowStaticDraw = true;
+  let forceNextStaticFrame = true;
+  let lastStaticDrawTs = -1e9;
+  let activeRenderer = null;
+
+  function applyQualityToRenderer(r) {{
+    if (!r || typeof r.setPixelRatio !== 'function') return;
+    try {{
+      const target = calcDpr();
+      r.setPixelRatio(target);
+      if (typeof r.setSize === 'function' && window.innerWidth > 0 && window.innerHeight > 0) {{
+        r.setSize(window.innerWidth, window.innerHeight, false);
+      }}
+    }} catch {{}}
+  }}
+
+  function patchThreeRenderer(r) {{
+    if (!r || typeof r !== 'object' || r.__deckPatched) return;
+    r.__deckPatched = true;
+    activeRenderer = r;
+    if (typeof r.setPixelRatio === 'function') {{
+      const origSetPR = r.setPixelRatio.bind(r);
+      r.setPixelRatio = function(val) {{
+        const eff = (!cfg.normalPlay && cfg.res3d > 0) ? Math.min(Number(val) || 1, calcDpr()) : val;
+        return origSetPR(eff);
+      }};
+    }}
+    if (typeof r.render === 'function') {{
+      const origRender = r.render.bind(r);
+      r.render = function() {{
+        if (!cfg.normalPlay && (cfg.staticMode || cfg.zeroDPure) && !allowStaticDraw) {{
+          return;
+        }}
+        return origRender.apply(this, arguments);
+      }};
+    }}
+    applyQualityToRenderer(r);
+  }}
+
+  try {{
+    let backingR = window.__renderizador;
+    if (backingR) patchThreeRenderer(backingR);
+    Object.defineProperty(window, '__renderizador', {{
+      get: () => backingR,
+      set: (val) => {{ backingR = val; patchThreeRenderer(val); }},
+      configurable: true
+    }});
+  }} catch {{}}
+
+  // Ao clicar ou digitar no Modo Estático, atualiza 1 quadro instantaneamente
+  for (const evt of ['pointerdown', 'keydown']) {{
+    window.addEventListener(evt, () => {{
+      if (!cfg.normalPlay && cfg.staticMode) forceNextStaticFrame = true;
+    }}, {{ capture: true, passive: true }});
+  }}
+
+  // 2c. Suspensão de AudioContext quando mudo (zera CPU de síntese WebAudio)
+  const trackedAudioCtxs = [];
+  for (const key of ['AudioContext', 'webkitAudioContext']) {{
+    try {{
+      const OrigAC = window[key];
+      if (typeof OrigAC === 'function') {{
+        window[key] = function(...args) {{
+          const ac = new OrigAC(...args);
+          trackedAudioCtxs.push(ac);
+          if (cfg.muted && typeof ac.suspend === 'function') ac.suspend().catch(() => {{}});
+          return ac;
+        }};
+        window[key].prototype = OrigAC.prototype;
+      }}
+    }} catch {{}}
+  }}
+
+  function syncAudioSuspend() {{
+    for (const ac of trackedAudioCtxs) {{
+      try {{
+        if (cfg.muted && ac.state === 'running' && typeof ac.suspend === 'function') ac.suspend().catch(() => {{}});
+        else if (!cfg.muted && ac.state === 'suspended' && typeof ac.resume === 'function') ac.resume().catch(() => {{}});
+      }} catch {{}}
+    }}
+  }}
 
   // 3. Interceptador WebGL:
   //    - Se normalPlay: WebGL 100% nativo e limpo!
@@ -689,26 +786,34 @@ fn build_game_init_script(perf: EffectivePerf, capture_analyst: bool, account_na
       }}
       const a = Object.assign({{}}, attrs || {{}}, {{
         antialias: false,
-        preserveDrawingBuffer: false,
+        preserveDrawingBuffer: cfg.staticMode ? true : false,
         powerPreference: 'low-power',
         stencil: false
       }});
       const ctx = origGetCtx.call(this, type, a);
       if (ctx) {{
-        // Corta Mipmaps WebGL (-33% memória de texturas na GPU)
+        // Corta Mipmaps WebGL (-33% memória de texturas) + MSAA oculto em RenderBuffers WebGL2
         try {{
           ctx.generateMipmap = function() {{}};
           const origTexParam = ctx.texParameteri.bind(ctx);
           ctx.texParameteri = function(target, pname, param) {{
-            // Converte filtros MIPMAP (9984..9987) para NEAREST (9728) para nunca renderizar preto
             if (pname === 10241 && param >= 9984 && param <= 9987) {{
               return origTexParam(target, pname, 9728);
             }}
             return origTexParam(target, pname, param);
           }};
+          if (typeof ctx.renderbufferStorageMultisample === 'function') {{
+            const origMs = ctx.renderbufferStorageMultisample.bind(ctx);
+            ctx.renderbufferStorageMultisample = function(...msArgs) {{
+              if (!cfg.normalPlay && msArgs.length >= 2 && Number(msArgs[1]) > 0) {{
+                msArgs[1] = 0;
+              }}
+              return origMs(...msArgs);
+            }};
+          }}
         }} catch {{}}
         webglContexts.add({{ canvas: this, ctx }});
-        if (cfg.staticMode) {{
+        if (cfg.zeroDPure) {{
           this.style.visibility = 'hidden';
         }} else if (cfg.res3d > 0 && cfg.res3d <= 360) {{
           this.style.imageRendering = 'pixelated';
@@ -788,9 +893,27 @@ fn build_game_init_script(perf: EffectivePerf, capture_analyst: bool, account_na
     const id = fakeId++;
     const t = setTimeout(() => {{
       pendingTimers.delete(id);
-      origRAF((ts) => {{
+      const fire = (ts) => {{
         lastRenderAt = ts;
+        if (isStatic) {{
+          if (forceNextStaticFrame || ts - lastStaticDrawTs >= 2500) {{
+            allowStaticDraw = true;
+            lastStaticDrawTs = ts;
+            forceNextStaticFrame = false;
+          }} else {{
+            allowStaticDraw = false;
+          }}
+        }} else {{
+          allowStaticDraw = true;
+        }}
         try {{ cb(ts); }} catch {{}}
+        if (isStatic) allowStaticDraw = false;
+      }};
+      // Watchdog de Bandeja: se o Windows pausar VSync, dispara via timer após 280ms
+      let ran = false;
+      const wd = setTimeout(() => {{ if (!ran) {{ ran = true; fire(performance.now()); }} }}, 280);
+      origRAF((ts) => {{
+        if (!ran) {{ ran = true; clearTimeout(wd); fire(ts); }}
       }});
     }}, Math.max(16, wait));
     pendingTimers.set(id, t);
@@ -815,17 +938,20 @@ fn build_game_init_script(perf: EffectivePerf, capture_analyst: bool, account_na
     if (typeof next.res3d === 'number') cfg.res3d = next.res3d;
     if (typeof next.staticMode === 'boolean') cfg.staticMode = next.staticMode;
     if (typeof next.normalPlay === 'boolean') cfg.normalPlay = next.normalPlay;
+    if (typeof next.muted === 'boolean') {{ cfg.muted = next.muted; syncAudioSuspend(); }}
 
-    const isPaused = !cfg.normalPlay && (cfg.staticMode || cfg.zeroDPure);
+    const isHiddenCanvas = !cfg.normalPlay && cfg.zeroDPure;
+    if (!cfg.normalPlay && cfg.staticMode) forceNextStaticFrame = true;
     for (const entry of webglContexts) {{
       try {{
-        entry.canvas.style.visibility = isPaused ? 'hidden' : '';
-        entry.canvas.style.imageRendering = (!isPaused && !cfg.normalPlay && cfg.res3d > 0 && cfg.res3d <= 360) ? 'pixelated' : '';
+        entry.canvas.style.visibility = isHiddenCanvas ? 'hidden' : '';
+        entry.canvas.style.imageRendering = (!isHiddenCanvas && !cfg.normalPlay && cfg.res3d > 0 && cfg.res3d <= 360) ? 'pixelated' : '';
       }} catch {{}}
     }}
     syncUiLiteAndBanner();
 
-    if (prevRes !== cfg.res3d || prevStatic !== isPaused || prevNorm !== cfg.normalPlay) {{
+    if (prevRes !== cfg.res3d || prevStatic !== (cfg.staticMode || cfg.zeroDPure) || prevNorm !== cfg.normalPlay) {{
+      if (activeRenderer) applyQualityToRenderer(activeRenderer);
       try {{ window.dispatchEvent(new Event('resize')); }} catch {{}}
     }}
   }};
@@ -839,7 +965,8 @@ fn build_game_init_script(perf: EffectivePerf, capture_analyst: bool, account_na
         res = perf.res_3d,
         st = perf.static_mode,
         zd = perf.zero_d_pure,
-        np = perf.normal_play
+        np = perf.normal_play,
+        mu = perf.muted
     ));
 
     if capture_analyst {
@@ -1032,6 +1159,14 @@ fn main() {
         let _ = view.set_memory_usage_level(MemoryUsageLevel::Low);
         let _ = view.set_is_muted(perf.muted);
         let _ = view.zoom((perf.zoom_pct as f64) / 100.0);
+        let pf_proxy = proxy.clone();
+        let pf_tid = acc.id.clone();
+        let _ = view.set_process_failed_handler(move |kind| {
+            let _ = pf_proxy.send_event(UserEvent::ProcessFailed {
+                tab_id: pf_tid.clone(),
+                kind,
+            });
+        });
 
         let new_pid = shell_view
             .get_process_infos()
@@ -1076,8 +1211,8 @@ fn main() {
                 let _ = t.view.set_is_muted(ep.muted);
                 let _ = t.view.zoom((ep.zoom_pct as f64) / 100.0);
                 let js = format!(
-                    "window.__applyDeckPerf && window.__applyDeckPerf({{fps:{},res3d:{},staticMode:{},normalPlay:{}}});",
-                    ep.fps, ep.res_3d, ep.static_mode, ep.normal_play
+                    "window.__applyDeckPerf && window.__applyDeckPerf({{fps:{},res3d:{},staticMode:{},normalPlay:{},muted:{}}});",
+                    ep.fps, ep.res_3d, ep.static_mode, ep.normal_play, ep.muted
                 );
                 let _ = t.view.evaluate_script(&js);
                 // EcoQoS (Modo de Eficiência do Windows 11) automático em abas econômicas/bandeja
@@ -1388,6 +1523,7 @@ fn main() {
                 }
                 "trim" => {
                     for t in &game_tabs {
+                        let _ = t.view.collect_garbage_cdp();
                         let _ = t.view.evaluate_script("window.__deckLightGC && window.__deckLightGC();");
                         let _ = t.view.set_memory_usage_level(MemoryUsageLevel::Low);
                     }
@@ -1407,6 +1543,7 @@ fn main() {
                     last_auto_trim = Instant::now();
                     do_trim = true;
                     for t in &game_tabs {
+                        let _ = t.view.collect_garbage_cdp();
                         let _ = t.view.evaluate_script("window.__deckLightGC && window.__deckLightGC();");
                         let _ = t.view.set_memory_usage_level(MemoryUsageLevel::Low);
                     }
@@ -1446,6 +1583,33 @@ fn main() {
                 let payload = json!({ "ok": ok, "msg": msg, "chatId": chat_id });
                 let js = format!("window.__onTgStatus && window.__onTgStatus({});", payload);
                 let _ = shell_view.evaluate_script(&js);
+            }
+            Event::UserEvent(UserEvent::ProcessFailed { tab_id, kind }) => {
+                if let Some(acc) = accounts.iter().find(|a| a.id == tab_id).cloned() {
+                    push_log(
+                        &mut logs_by_acct,
+                        &tab_id,
+                        format!("💥 Crash/OOM detectado (cód. {}) — recuperando aba...", kind),
+                    );
+                    telegram::send_alert_async(
+                        &tg_cfg,
+                        format!(
+                            "💥 Crash / Out of Memory detectado!\nConta: {}\nA aba foi recriada automaticamente (confira se precisa clicar em 'Jogar').",
+                            acc.name
+                        ),
+                    );
+                    if let Some(pos) = game_tabs.iter().position(|t| t.id == tab_id) {
+                        game_tabs.remove(pos);
+                        let ep = effective_perf(&cfg, &acc, tab_id == active_tab_id, app_hidden);
+                        let known = collect_known_pids(shell_renderer_pid, &dash_view, &game_tabs);
+                        let tab = spawn_game_tab(&acc, ep, &mut shared_ctx, &window, &proxy, &known, &shell_view);
+                        game_tabs.insert(pos, tab);
+                        do_layout(
+                            &window, &shell_view, &mut shared_ctx, &game_tabs, &mut dash_view,
+                            &cfg, &active_tab_id, modal_open, shell_renderer_pid,
+                        );
+                    }
+                }
             }
             Event::UserEvent(UserEvent::IpcFromGame { tab_id, msg }) => {
                 if let Ok(v) = serde_json::from_str::<Value>(&msg) {
@@ -1667,12 +1831,13 @@ fn main() {
                     "gc_one" => {
                         if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
                             if let Some(t) = game_tabs.iter().find(|t| t.id == id) {
+                                let _ = t.view.collect_garbage_cdp();
                                 let _ = t.view.evaluate_script("window.__deckLightGC && window.__deckLightGC();");
                                 let _ = t.view.set_memory_usage_level(MemoryUsageLevel::Low);
                                 if let Some(pid) = t.renderer_pid {
                                     let _ = monitor.query_pid(pid, true);
                                 }
-                                push_log(&mut logs_by_acct, id, "GC V8 + Trim sem reload executado".into());
+                                push_log(&mut logs_by_acct, id, "GC profundo (CDP + Trim) sem reload".into());
                             }
                             let infos = shell_view.get_process_infos();
                             let dpid = dash_view.as_ref().and_then(|(_, p)| *p);
@@ -1681,9 +1846,10 @@ fn main() {
                     }
                     "gc_all" | "trim_ram" => {
                         for t in &game_tabs {
+                            let _ = t.view.collect_garbage_cdp();
                             let _ = t.view.evaluate_script("window.__deckLightGC && window.__deckLightGC();");
                             let _ = t.view.set_memory_usage_level(MemoryUsageLevel::Low);
-                            push_log(&mut logs_by_acct, &t.id, "Otimização global sem reload executada".into());
+                            push_log(&mut logs_by_acct, &t.id, "GC profundo global (CDP + Trim) sem reload".into());
                         }
                         let infos = shell_view.get_process_infos();
                         let dpid = dash_view.as_ref().and_then(|(_, p)| *p);

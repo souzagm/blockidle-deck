@@ -1905,6 +1905,12 @@ pub trait WebViewExtWindows {
 
   /// Returns (pid, process_kind) for all processes in this WebView2 environment.
   fn get_process_infos(&self) -> Vec<(u32, i32)>;
+
+  /// Triggers deep V8 + Blink DOM garbage collection via CDP without reloading.
+  fn collect_garbage_cdp(&self) -> Result<()>;
+
+  /// Registers a handler called when the renderer/GPU process fails or crashes (OOM, etc.).
+  fn set_process_failed_handler<F: Fn(i32) + 'static>(&self, handler: F) -> Result<()>;
 }
 
 #[cfg(target_os = "windows")]
@@ -1935,6 +1941,14 @@ impl WebViewExtWindows for WebView {
 
   fn get_process_infos(&self) -> Vec<(u32, i32)> {
     self.webview.get_process_infos()
+  }
+
+  fn collect_garbage_cdp(&self) -> Result<()> {
+    self.webview.collect_garbage_cdp()
+  }
+
+  fn set_process_failed_handler<F: Fn(i32) + 'static>(&self, handler: F) -> Result<()> {
+    self.webview.set_process_failed_handler(handler)
   }
 }
 

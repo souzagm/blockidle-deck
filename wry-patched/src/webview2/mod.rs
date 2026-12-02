@@ -1680,6 +1680,36 @@ impl InnerWebView {
     out
   }
 
+  pub fn collect_garbage_cdp(&self) -> Result<()> {
+    let method = HSTRING::from("HeapProfiler.collectGarbage");
+    let params = HSTRING::from("{}");
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+    unsafe {
+      self
+        .webview
+        .CallDevToolsProtocolMethod(&method, &params, &handler)
+        .map_err(Into::into)
+    }
+  }
+
+  pub fn set_process_failed_handler<F: Fn(i32) + 'static>(&self, cb: F) -> Result<()> {
+    let handler = ProcessFailedEventHandler::create(Box::new(move |_, args_opt| {
+      let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+      if let Some(args) = args_opt {
+        let _ = unsafe { args.ProcessFailedKind(&mut kind) };
+      }
+      cb(kind.0);
+      Ok(())
+    }));
+    let mut token = EventRegistrationToken::default();
+    unsafe {
+      self
+        .webview
+        .add_ProcessFailed(&handler, &mut token)
+        .map_err(Into::into)
+    }
+  }
+
   #[cfg(any(debug_assertions, feature = "devtools"))]
   pub fn open_devtools(&self) {
     let _ = unsafe { self.webview.OpenDevToolsWindow() };

@@ -2,6 +2,15 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.6.0] - 2026-12-01
+### Corrigido
+- Corrigido crash *Out of Memory* em contas grandes/Kuudra subindo o teto V8 de `128 MB` para `512 MB` (mantendo `--optimize-for-size` e Auto-Limpeza).
+### Adicionado
+- Hook direto em `window.__renderizador` (Three.js): vence o hardcode `GRAF_LEVE` na Grade e pula `r.render()` no Modo Estático mantendo a última imagem congelada (atualizando ao clicar/digitar) sem vazar RAM.
+- GC profundo via CDP (`HeapProfiler.collectGarbage`) limpando V8 + Blink DOM sem recarregar a página.
+- Detecção automática de crash/OOM (`ProcessFailed`) com alerta imediato no Telegram e recuperação automática da aba.
+- Corte de MSAA oculto em `renderbufferStorageMultisample`, suspensão de `AudioContext` quando mudo, bloqueio seletivo de `blur` e watchdog de `rAF` (280ms) na Bandeja.
+
 ## [v2.5.0] - 2026-12-01
 ### Adicionado
 - Painel visual **🎲 RNG Meter** na aba *Meu Estado & Estoque* do Dashboard (Kuudra A1–A5, Catacumbas e Slayers com filtro rápido e barras de progresso).
