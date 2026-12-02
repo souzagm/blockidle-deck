@@ -189,6 +189,26 @@
       color: var(--muted);
     }
     .kuudra-mat-bar strong { color: #e5e7eb; }
+    .craft-btn {
+      background: #111827; border: 1px solid #1f2937; color: #e5e7eb;
+      border-radius: 7px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+      transition: background .12s, border-color .12s;
+    }
+    .craft-btn:hover { background: #1e293b; border-color: #334155; }
+    .craft-btn.active { background: #1d2b53; border-color: #38bdf8; color: #e0f2fe; font-weight: 700; }
+    .craft-combo-wrap { position: relative; flex: 1; min-width: 260px; }
+    .craft-combo-list {
+      position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 50;
+      background: #0b1120; border: 1px solid #334155; border-radius: 8px;
+      max-height: 280px; overflow-y: auto; box-shadow: 0 14px 36px rgba(0,0,0,.65);
+      display: none;
+    }
+    .craft-combo-list.open { display: block; }
+    .craft-combo-item {
+      padding: 7px 11px; cursor: pointer; display: flex; justify-content: space-between;
+      align-items: center; gap: 8px; border-bottom: 1px solid #131c31; font-size: 12.5px;
+    }
+    .craft-combo-item:hover, .craft-combo-item.selected { background: #172554; color: #fff; }
   </style>
 </head>
 <body>
@@ -511,24 +531,26 @@
       </div>
 
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
-        <input id="craftSearch" type="search" placeholder="Buscar receita (ex: mistura de gemas, batata, mithril, rubi...)" style="flex:1;min-width:240px" />
-        <button id="craftFavBtn" class="tab" style="padding:6px 12px" onclick="toggleCraftFav()" title="Favoritar / Desfavoritar receita atual">☆ Favorito</button>
+        <div class="craft-combo-wrap">
+          <input id="craftSearch" type="search" autocomplete="off" placeholder="Digite ou clique para escolher o craft (ex: mistura de gemas, rubi, livro...)" style="width:100%" />
+          <div id="craftComboList" class="craft-combo-list"></div>
+        </div>
+        <button id="craftFavBtn" class="craft-btn" style="padding:7px 12px" onclick="toggleCraftFav()" title="Favoritar / Desfavoritar receita atual">☆ Favorito</button>
       </div>
 
       <div id="craftCats" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"></div>
 
-      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
-        <select id="craftSelect" style="flex:1;min-width:280px;font-weight:600"></select>
+      <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
         <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
           <span class="muted" style="font-size:12px">Qtd:</span>
-          <button class="tab" style="padding:4px 9px" onclick="stepCraftQty(-1)">-</button>
+          <button class="craft-btn" onclick="stepCraftQty(-1)">-</button>
           <input id="craftQty" type="number" min="1" max="1000000" value="1" style="width:76px;text-align:center" />
-          <button class="tab" style="padding:4px 9px" onclick="stepCraftQty(1)">+</button>
-          <button class="tab" style="padding:4px 8px" onclick="setCraftQty(1)">1</button>
-          <button class="tab" style="padding:4px 8px" onclick="setCraftQty(5)">5</button>
-          <button class="tab" style="padding:4px 8px" onclick="setCraftQty(10)">10</button>
-          <button class="tab" style="padding:4px 8px" onclick="setCraftQty(64)">64</button>
-          <button class="tab active" style="padding:4px 10px" onclick="setCraftQtyMax()">Máx</button>
+          <button class="craft-btn" onclick="stepCraftQty(1)">+</button>
+          <button class="craft-btn" onclick="setCraftQty(1)">1</button>
+          <button class="craft-btn" onclick="setCraftQty(5)">5</button>
+          <button class="craft-btn" onclick="setCraftQty(10)">10</button>
+          <button class="craft-btn" onclick="setCraftQty(64)">64</button>
+          <button class="craft-btn active" onclick="setCraftQtyMax()">Máx</button>
         </div>
         <div style="display:flex;align-items:center;gap:5px">
           <span class="muted" style="font-size:12px">Slots Forja:</span>
@@ -696,10 +718,10 @@
       } catch {}
     }
 
-    document.querySelectorAll('.tab').forEach((btn) => {
+    document.querySelectorAll('nav.tabs .tab[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         activeTab = btn.dataset.tab;
-        document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('nav.tabs .tab[data-tab]').forEach((b) => b.classList.toggle('active', b === btn));
         document.querySelectorAll('.tab-content').forEach((sec) => {
           sec.classList.toggle('hidden', sec.id !== `tab-${activeTab}`);
         });
@@ -1375,6 +1397,9 @@
       return fmtDurationMin(hours * 60);
     }
 
+    let craftSelectedId = localStorage.getItem('craftSelectedId') || 'gemstone_mixture';
+    let craftComboQuery = '';
+
     async function ensureCraftCatalog() {
       if (craftCatalogLoaded) return;
       const data = await fetch('/api/recipes').then((r) => r.json());
@@ -1386,9 +1411,20 @@
       craftRecipesList.sort((a, b) => (a.nome || a.id).localeCompare(b.nome || b.id, 'pt-BR'));
       craftRecipesMap.clear();
       for (const r of craftRecipesList) craftRecipesMap.set(r.id, r);
+      if (!craftRecipesMap.has(craftSelectedId) && craftRecipesList.length) {
+        craftSelectedId = craftRecipesList[0].id;
+      }
       craftCatalogLoaded = true;
       renderCraftCats();
-      populateCraftSelect();
+      syncCraftInputLabel();
+    }
+
+    function syncCraftInputLabel() {
+      const inp = document.getElementById('craftSearch');
+      const r = craftRecipesMap.get(craftSelectedId);
+      if (inp && r && document.activeElement !== inp) {
+        inp.value = `${r.nome || r.id} [${r.categoria}${r.forgeMin ? ' · ' + fmtDurationMin(r.forgeMin) : ''}]`;
+      }
     }
 
     async function loadCraftContext() {
@@ -1403,7 +1439,7 @@
       const box = document.getElementById('craftCats');
       if (!box) return;
       box.innerHTML = CRAFT_CATS.map((cat) =>
-        `<button class="tab ${cat === craftActiveCat ? 'active' : ''}" style="padding:4px 10px;font-size:12px" onclick="setCraftCat('${cat}')">${cat === 'Favoritos' ? '⭐ Favoritos' : cat}</button>`
+        `<button class="craft-btn ${cat === craftActiveCat ? 'active' : ''}" onclick="setCraftCat('${cat}')">${cat === 'Favoritos' ? '⭐ Favoritos' : cat}</button>`
       ).join('');
     }
 
@@ -1411,16 +1447,12 @@
       craftActiveCat = cat;
       localStorage.setItem('craftCat', cat);
       renderCraftCats();
-      populateCraftSelect();
-      renderCraftView();
+      openCraftCombo(true);
     }
 
-    function populateCraftSelect() {
-      const sel = document.getElementById('craftSelect');
-      if (!sel) return;
-      const q = (document.getElementById('craftSearch')?.value || '').trim().toLowerCase();
-      const prevVal = sel.value || localStorage.getItem('craftSelectedId') || '';
-      const filtered = craftRecipesList.filter((r) => {
+    function getFilteredCraftList(queryText) {
+      const q = (queryText || '').trim().toLowerCase();
+      return craftRecipesList.filter((r) => {
         if (craftActiveCat === 'Favoritos' && !craftFavs.includes(r.id)) return false;
         if (craftActiveCat !== 'Todos' && craftActiveCat !== 'Favoritos' && r.categoria !== craftActiveCat) return false;
         if (q) {
@@ -1429,17 +1461,44 @@
         }
         return true;
       });
+    }
+
+    function openCraftCombo(clearQuery) {
+      const listEl = document.getElementById('craftComboList');
+      if (!listEl) return;
+      const filtered = getFilteredCraftList(clearQuery ? '' : craftComboQuery);
       document.getElementById('craftCatalogBadge').textContent = `${filtered.length}/${craftRecipesList.length} receitas oficiais`;
       if (!filtered.length) {
-        sel.innerHTML = '<option value="">Nenhuma receita encontrada</option>';
-        return;
+        listEl.innerHTML = '<div class="craft-combo-item muted">Nenhuma receita encontrada</div>';
+      } else {
+        listEl.innerHTML = filtered.slice(0, 80).map((r) => {
+          const favIc = craftFavs.includes(r.id) ? '★ ' : '';
+          const meta = `${r.categoria}${r.forgeMin ? ' · 🔥 ' + fmtDurationMin(r.forgeMin) : ''}`;
+          return `<div class="craft-combo-item ${r.id === craftSelectedId ? 'selected' : ''}" onmousedown="pickCraftRecipe('${r.id}')">
+            <span>${favIc}<strong>${r.nome || r.id}</strong></span>
+            <span class="muted" style="font-size:11px">${meta}</span>
+          </div>`;
+        }).join('');
       }
-      sel.innerHTML = filtered
-        .map((r) => `<option value="${r.id}">${r.nome || r.id} [${r.categoria}${r.forgeMin ? ' · ' + fmtDurationMin(r.forgeMin) : ''}]</option>`)
-        .join('');
-      if (prevVal && filtered.some((r) => r.id === prevVal)) {
-        sel.value = prevVal;
-      }
+      listEl.classList.add('open');
+    }
+
+    function closeCraftCombo() {
+      const listEl = document.getElementById('craftComboList');
+      if (listEl) listEl.classList.remove('open');
+      syncCraftInputLabel();
+    }
+
+    function pickCraftRecipe(id) {
+      craftSelectedId = id;
+      craftComboQuery = '';
+      localStorage.setItem('craftSelectedId', id);
+      const listEl = document.getElementById('craftComboList');
+      if (listEl) listEl.classList.remove('open');
+      const inp = document.getElementById('craftSearch');
+      if (inp) inp.blur();
+      syncCraftInputLabel();
+      renderCraftView();
     }
 
     function getSelectedStockMap() {
@@ -1560,10 +1619,10 @@
     }
 
     function renderCraftView() {
-      const sel = document.getElementById('craftSelect');
-      const targetId = sel ? sel.value : '';
-      if (!targetId) return;
+      const targetId = craftSelectedId;
+      if (!targetId || !craftRecipesMap.has(targetId)) return;
       localStorage.setItem('craftSelectedId', targetId);
+      document.getElementById('craftCatalogBadge').textContent = `${craftRecipesList.length} receitas oficiais`;
 
       const favBtn = document.getElementById('craftFavBtn');
       const isFav = craftFavs.includes(targetId);
@@ -1647,24 +1706,33 @@
       renderCraftView();
     }
     function setCraftQtyMax() {
-      const sel = document.getElementById('craftSelect');
-      if (!sel || !sel.value) return;
-      const m = computeMaxCraftable(sel.value, getSelectedStockMap());
+      if (!craftSelectedId) return;
+      const m = computeMaxCraftable(craftSelectedId, getSelectedStockMap());
       document.getElementById('craftQty').value = Math.max(1, m);
       renderCraftView();
     }
     function toggleCraftFav() {
-      const id = document.getElementById('craftSelect')?.value;
+      const id = craftSelectedId;
       if (!id) return;
       if (craftFavs.includes(id)) craftFavs = craftFavs.filter((x) => x !== id);
       else craftFavs.push(id);
       localStorage.setItem('craftFavs', JSON.stringify(craftFavs));
-      if (craftActiveCat === 'Favoritos') populateCraftSelect();
       renderCraftView();
     }
 
-    document.getElementById('craftSearch').addEventListener('input', () => { populateCraftSelect(); renderCraftView(); });
-    document.getElementById('craftSelect').addEventListener('change', renderCraftView);
+    const craftSearchEl = document.getElementById('craftSearch');
+    craftSearchEl.addEventListener('focus', () => {
+      craftComboQuery = '';
+      craftSearchEl.value = '';
+      openCraftCombo(true);
+    });
+    craftSearchEl.addEventListener('input', () => {
+      craftComboQuery = craftSearchEl.value;
+      openCraftCombo(false);
+    });
+    craftSearchEl.addEventListener('blur', () => {
+      setTimeout(closeCraftCombo, 140);
+    });
     document.getElementById('craftQty').addEventListener('input', renderCraftView);
 
     document.getElementById('playerSelect').addEventListener('change', (e) => {

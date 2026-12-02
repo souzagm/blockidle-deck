@@ -211,7 +211,7 @@ const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
         <rect x="5" y="4" width="1" height="1" fill="#f5d0fe"/><rect x="6" y="4" width="1" height="1" fill="#a855f7"/><rect x="7" y="4" width="1" height="1" fill="#f5d0fe"/>
       </svg>
       <span>BlockIdle Deck</span>
-      <span id="app-ver-badge" class="brand-badge">RUST v2.7</span>
+      <span id="app-ver-badge" class="brand-badge">RUST v2.7.1</span>
     </div>
 
     <button class="btn primary" onclick="openModal(null)">+ Conta</button>
@@ -409,7 +409,7 @@ const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
           </div>
         </div>
         <div id="ver-footer" style="text-align:center;font-size:10px;color:var(--muted);padding:2px 0 6px;opacity:.85;">
-          BlockIdle Deck · Rust v2.7
+          BlockIdle Deck · Rust v2.7.1
         </div>
       </div>
     </aside>

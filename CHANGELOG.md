@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.7.1] - 2026-12-01
+### Corrigido
+- Corrigido bug onde clicar nos botões internos da aba Craft (`Favorito`, `+`, `-`, `1`, `5`, `10`, `64`, `Máx`, categorias) saía da aba Craft (isolados em classe `craft-btn` e listener restrito a `nav.tabs .tab[data-tab]`).
+### Melhorado
+- Unificado busca e seleção de receitas em **1 único campo Combobox** com lista suspensa filtrada instantaneamente ao digitar.
+
 ## [v2.7.0] - 2026-12-01
 ### Adicionado
 - Nova aba **⚒️ Craft & Cascata** no Dashboard Local com catálogo completo de **971 receitas oficiais** (`GET /api/recipes` + `GET /api/craft/context`).
