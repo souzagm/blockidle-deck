@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.7.0] - 2026-12-01
+### Adicionado
+- Nova aba **⚒️ Craft & Cascata** no Dashboard Local com catálogo completo de **971 receitas oficiais** (`GET /api/recipes` + `GET /api/craft/context`).
+- Árvore recursiva até o item base com reserva compartilhada de estoque (`Precisa / Tem / Falta / ✅ Pronto`), botão **`Máx`** por busca binária, filtros de categoria, favoritos e seleção de fontes de estoque (Mochila, Ilha/Baús, Saco/Bolsas, Fazenda, Ender Chest, Minions).
+- Cálculo de **Tempo Total de Forja em cascata** (1 slot e slots paralelos), **ETA real de Farm** cruzado com o SQLite e **Custo Estimado no Bazar** para os itens faltantes.
+
 ## [v2.6.0] - 2026-12-01
 ### Corrigido
 - Corrigido crash *Out of Memory* em contas grandes/Kuudra subindo o teto V8 de `128 MB` para `512 MB` (mantendo `--optimize-for-size` e Auto-Limpeza).

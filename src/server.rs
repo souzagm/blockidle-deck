@@ -9,6 +9,7 @@ use tiny_http::{Header, Method, Response, Server};
 
 const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
 const ITEM_NAMES_SEED: &str = include_str!("../assets/item_names_seed.json");
+const RECIPES_CATALOG_JSON: &str = include_str!("../assets/recipes_catalog.json");
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -122,6 +123,15 @@ pub fn start_embedded_server(
                 continue;
             }
 
+            if method == Method::Get && path == "/api/recipes" {
+                let resp = Response::from_string(RECIPES_CATALOG_JSON)
+                    .with_status_code(200)
+                    .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap())
+                    .with_header(Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap());
+                let _ = req.respond(resp);
+                continue;
+            }
+
             if method == Method::Get && path == "/api/health" {
                 let body = json!({ "ok": true, "engine": "rust-native", "now": now_ms() });
                 let _ = req.respond(json_resp(200, &body));
@@ -166,6 +176,7 @@ pub fn start_embedded_server(
                     (Method::Get, "/api/summary") => Some(handle_summary(conn)),
                     (Method::Get, "/api/metrics/current") => Some(handle_current(conn, &query)),
                     (Method::Get, "/api/metrics/inventory") => Some(handle_inventory(conn, &query)),
+                    (Method::Get, "/api/craft/context") => Some(handle_craft_context(conn, &query)),
                     (Method::Get, "/api/metrics/farm") => Some(handle_farm(conn, &query)),
                     (Method::Get, "/api/metrics/dungeons") => Some(handle_dungeons(conn, &query)),
                     (Method::Get, "/api/metrics/combat") => Some(handle_combat(conn, &query)),
@@ -952,6 +963,127 @@ fn handle_current(conn: &Connection, query: &HashMap<String, String>) -> Value {
         },
         "minionsCount": e.get("minions").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
         "slotsMinion": e.get("slotsMinion").and_then(|v| v.as_i64()).unwrap_or(0)
+    })
+}
+
+fn handle_craft_context(conn: &Connection, query: &HashMap<String, String>) -> Value {
+    let req_pid = query.get("playerId").map(|s| s.as_str()).unwrap_or("");
+    let (cap, pid, e) = match get_latest_estado(conn, req_pid) {
+        Some(x) => x,
+        None => return json!({ "available": false, "stockBySource": {}, "bazar": {}, "farmRates": {} }),
+    };
+
+    let mut by_src: HashMap<&str, HashMap<String, f64>> = HashMap::new();
+    let mut add_src = |src: &'static str, id: &str, q: f64| {
+        if q > 0.0 {
+            *by_src.entry(src).or_default().entry(id.to_string()).or_insert(0.0) += q;
+        }
+    };
+
+    if let Some(inv) = e.get("inventario").and_then(|v| v.as_object()) {
+        for (k, v) in inv {
+            if let Some(q) = v.as_f64() {
+                add_src("mochila", k, q);
+            }
+        }
+    }
+    if let Some(gd) = e.get("guardado").and_then(|v| v.as_object()) {
+        for (loc, bag) in gd {
+            let bucket: &'static str = if loc.starts_with("bau:") {
+                "ilha"
+            } else if loc.starts_with("bolsa") || loc == "saco" {
+                "saco"
+            } else if loc.starts_with("fazenda:") {
+                "fazenda"
+            } else if loc == "ender" {
+                "ender"
+            } else if loc.starts_with("guarda") {
+                "guarda_roupa"
+            } else {
+                "saco"
+            };
+            if let Some(obj) = bag.as_object() {
+                for (k, v) in obj {
+                    if let Some(q) = v.as_f64() {
+                        add_src(bucket, k, q);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(minions) = e.get("minions").and_then(|v| v.as_array()) {
+        for m in minions {
+            if let Some(est_m) = m.get("inv").or_else(|| m.get("estoque")).and_then(|v| v.as_object()) {
+                for (k, v) in est_m {
+                    if let Some(q) = v.as_f64() {
+                        add_src("minions", k, q);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut bazar = Map::new();
+    if let Ok(mut st) = conn.prepare("SELECT item_id, COALESCE(compra, venda) FROM bazar_prices") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))) {
+            for (k, v) in rows.flatten() {
+                if let Some(p) = v.filter(|&x| x > 0.0) {
+                    bazar.insert(k, json!(p));
+                }
+            }
+        }
+    }
+
+    // Taxas reais de farm por hora (última 1h para o player selecionado)
+    let mut farm_rates = Map::new();
+    let since = now_ms() - 60 * 60_000;
+    let mut snaps: Vec<(i64, Value)> = Vec::new();
+    if let Ok(mut st) = conn.prepare(
+        "SELECT captured_at, estado_json FROM state_snapshots WHERE player_id = ?1 AND captured_at >= ?2 ORDER BY captured_at ASC",
+    ) {
+        if let Ok(rows) = st.query_map(params![pid, since], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for (ts, ej) in rows.flatten() {
+                if let Ok(v) = serde_json::from_str::<Value>(&ej) {
+                    snaps.push((ts, v));
+                }
+            }
+        }
+    }
+    if snaps.len() >= 2 {
+        let dt_h = ((snaps.last().unwrap().0 - snaps.first().unwrap().0) as f64) / 3_600_000.0;
+        if dt_h > 0.002 {
+            if let (Some(fc), Some(lc)) = (
+                snaps.first().unwrap().1.get("colecoes").and_then(|v| v.as_object()),
+                snaps.last().unwrap().1.get("colecoes").and_then(|v| v.as_object()),
+            ) {
+                for (id, lv) in lc {
+                    let lval = lv.as_f64().unwrap_or(0.0);
+                    let fval = fc.get(id).and_then(|v| v.as_f64()).unwrap_or(lval);
+                    let diff = lval - fval;
+                    if diff > 0.0 {
+                        farm_rates.insert(id.clone(), json!((diff / dt_h * 10.0).round() / 10.0));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut stock_json = Map::new();
+    for (src, items) in by_src {
+        let mut inner = Map::new();
+        for (id, q) in items {
+            inner.insert(id, json!(q));
+        }
+        stock_json.insert(src.to_string(), Value::Object(inner));
+    }
+
+    json!({
+        "available": true,
+        "capturedAt": cap,
+        "playerId": pid,
+        "stockBySource": stock_json,
+        "bazar": bazar,
+        "farmRates": farm_rates
     })
 }
 
