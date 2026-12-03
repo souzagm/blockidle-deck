@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -32,6 +32,8 @@ struct ProcessorState {
     last_pid: Option<String>,
     prev_stock_by_pid: HashMap<String, HashMap<String, f64>>,
     last_maint_by_pid: HashMap<String, i64>,
+    alerted_run_ids: HashSet<String>,
+    last_run_err_by_key: HashMap<String, i64>,
     names_cache: HashMap<String, String>,
     tg_cfg: Arc<Mutex<crate::telegram::TelegramConfig>>,
 }
@@ -39,6 +41,11 @@ struct ProcessorState {
 fn is_high_gem(id: &str) -> bool {
     let l = id.to_lowercase();
     l.contains("flawless") || l.contains("perfect") || l.contains("impecavel") || l.contains("perfeita")
+}
+
+fn is_essence(id: &str) -> bool {
+    let l = id.to_lowercase();
+    l.contains("essencia") || l.contains("essence")
 }
 
 fn is_equipment_or_rare(id: &str) -> bool {
@@ -56,6 +63,102 @@ fn is_equipment_or_rare(id: &str) -> bool {
         "scroll", "nucleo", "handle", "livro", "runa"
     ];
     l.split('_').any(|tok| EXACT_TOKENS.contains(&tok))
+}
+
+fn is_kuudra_relevant_drop(id: &str) -> bool {
+    if is_essence(id) {
+        return false;
+    }
+    let l = id.to_lowercase();
+    if l.contains("chave") || l.contains("key") {
+        return false;
+    }
+    is_equipment_or_rare(id)
+}
+
+fn is_catacumba_relevant_drop(id: &str) -> bool {
+    is_essence(id) || is_equipment_or_rare(id)
+}
+
+fn is_nota_below_s_plus(nota: Option<&str>) -> bool {
+    match nota {
+        Some(n) => {
+            let trimmed = n.trim();
+            !trimmed.is_empty() && trimmed.to_uppercase() != "S+"
+        }
+        None => false,
+    }
+}
+
+fn format_dg_title(is_k: i64, raw_a: i64) -> String {
+    if is_k != 0 {
+        let ka = if raw_a > 10 { raw_a - 10 } else { raw_a };
+        let tier = match ka {
+            1 => " (Básico)",
+            2 => " (Quente)",
+            3 => " (Ardente)",
+            4 => " (Feroz)",
+            5 => " (Infernal)",
+            _ => "",
+        };
+        format!("Kuudra Andar {}{}", ka, tier)
+    } else {
+        format!("Catacumbas Andar {}", raw_a)
+    }
+}
+
+fn extract_error_message(data: &Value) -> Option<String> {
+    for key in ["erro", "error", "motivo", "mensagem", "msg", "aviso", "texto", "reason", "detail", "message"] {
+        if let Some(s) = data.get(key).and_then(|v| v.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_run_blocking_text(msg: &str) -> bool {
+    let l = msg.to_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "sem chave", "falta chave", "chave insuficiente", "precisa de chave", "não tem chave", "nao tem chave",
+        "sem dinheiro", "sem ouro", "ouro insuficiente", "dinheiro insuficiente", "saldo insuficiente",
+        "moedas insuficientes", "não tem ouro", "nao tem ouro", "falta ouro", "falta dinheiro",
+        "não pode iniciar", "nao pode iniciar", "não foi possível iniciar", "nao foi possivel iniciar",
+        "não pode continuar", "nao pode continuar", "falha ao iniciar", "corrida cancelada",
+        "run cancelada", "grupo cancelado", "party cancelada", "saiu do grupo", "expulso do grupo",
+        "sem membros", "membro offline", "membro desconect", "nível insuficiente", "nivel insuficiente",
+        "requisito", "chave do kuudra", "chave da catacumba"
+    ];
+    KEYWORDS.iter().any(|k| l.contains(k))
+}
+
+fn maybe_alert_run_block(st: &mut ProcessorState, acct_label: &str, reason: &str, captured_at: i64) {
+    let want_dg = st
+        .tg_cfg
+        .lock()
+        .map(|g| g.any_channel_enabled() && g.alert_dg)
+        .unwrap_or(false);
+    if !want_dg {
+        return;
+    }
+    let norm_reason: String = reason.trim().to_lowercase().chars().take(80).collect();
+    let key = format!("{}|{}", acct_label, norm_reason);
+    let last = st.last_run_err_by_key.get(&key).copied().unwrap_or(0);
+    if captured_at - last < 60_000 {
+        return;
+    }
+    if st.last_run_err_by_key.len() > 200 {
+        st.last_run_err_by_key.clear();
+    }
+    st.last_run_err_by_key.insert(key, captured_at);
+    crate::telegram::send_alert_rich_async(
+        &st.tg_cfg,
+        "🚨 Problema na Run — Não foi possível continuar".into(),
+        format!("Conta: {}\nMotivo: {}", acct_label, reason.trim()),
+        0xEF4444,
+    );
 }
 
 pub fn start_embedded_server(
@@ -85,6 +188,8 @@ pub fn start_embedded_server(
             last_pid: None,
             prev_stock_by_pid: HashMap::new(),
             last_maint_by_pid: HashMap::new(),
+            alerted_run_ids: HashSet::new(),
+            last_run_err_by_key: HashMap::new(),
             names_cache,
             tg_cfg,
         };
@@ -415,7 +520,10 @@ fn ingest_packet(conn: &Connection, st: &mut ProcessorState, pkt: &Value) {
                 let (want_drops, want_gems, want_maint) = st
                     .tg_cfg
                     .lock()
-                    .map(|g| (g.enabled && g.alert_drops, g.enabled && g.alert_gems, g.enabled && g.alert_maint))
+                    .map(|g| {
+                        let on = g.any_channel_enabled();
+                        (on && g.alert_drops, on && g.alert_gems, on && g.alert_maint)
+                    })
                     .unwrap_or((false, false, false));
 
                 if want_drops || want_gems {
@@ -476,13 +584,37 @@ fn ingest_packet(conn: &Connection, st: &mut ProcessorState, pkt: &Value) {
         }
     }
 
+    // Detectar erros HTTP em rotas de DG / Kuudra / Party (sem chave, sem dinheiro, bloqueios)
+    if transport == "fetch" || transport == "xhr" {
+        let status = pkt.get("status").and_then(|v| v.as_i64()).unwrap_or(200);
+        let url_l = url.to_lowercase();
+        let is_dg_url = url_l.contains("/catacumba")
+            || url_l.contains("/kuudra")
+            || url_l.contains("/party")
+            || url_l.contains("/grupo")
+            || url_l.contains("/masmorra")
+            || url_l.contains("/corrida")
+            || url_l.contains("/dungeon");
+        let ok_false = data.get("ok").and_then(|v| v.as_bool()) == Some(false);
+        if let Some(err_msg) = extract_error_message(data) {
+            let has_err_field = data.get("erro").is_some() || data.get("error").is_some();
+            if (is_dg_url && (status >= 400 || ok_false || has_err_field))
+                || ((status >= 400 || ok_false || has_err_field) && is_run_blocking_text(&err_msg))
+            {
+                let disp = if !acct_name.is_empty() { acct_name } else { "Conta" };
+                maybe_alert_run_block(st, disp, &err_msg, captured_at);
+            }
+        }
+    }
+
     if transport == "sse" || url.contains("/api/eventos") {
         let eff_pid = pid.or_else(|| st.last_pid.clone());
-        process_sse(conn, st, data, captured_at, eff_pid.as_deref());
+        let disp = if !acct_name.is_empty() { acct_name } else { "Conta" };
+        process_sse(conn, st, data, captured_at, eff_pid.as_deref(), disp);
     }
 }
 
-fn process_sse(conn: &Connection, st: &mut ProcessorState, data: &Value, captured_at: i64, pid: Option<&str>) {
+fn process_sse(conn: &Connection, st: &mut ProcessorState, data: &Value, captured_at: i64, pid: Option<&str>, acct_label: &str) {
     let t = data.get("t").and_then(|v| v.as_str()).unwrap_or("unknown");
     let ts = data.get("em").and_then(|v| v.as_i64()).unwrap_or(captured_at);
     let area = data.get("area").and_then(|v| v.as_str());
@@ -554,6 +686,38 @@ fn process_sse(conn: &Connection, st: &mut ProcessorState, data: &Value, capture
                    jogadores_json=COALESCE(excluded.jogadores_json, dungeon_runs.jogadores_json)",
                 params![cid, pid, ts, andar, is_k, ok, nota, tempo, mortes, jogs_str],
             );
+
+            // Alerta imediato se a run falhou ou saiu de S+
+            let is_fail = ok == 0;
+            let is_bad_grade = is_nota_below_s_plus(nota);
+            let want_dg = st.tg_cfg.lock().map(|g| g.any_channel_enabled() && g.alert_dg).unwrap_or(false);
+            if want_dg && (is_fail || is_bad_grade) && !st.alerted_run_ids.contains(cid) {
+                if st.alerted_run_ids.len() > 500 {
+                    st.alerted_run_ids.clear();
+                }
+                st.alerted_run_ids.insert(cid.to_string());
+                let dg_title = format_dg_title(is_k, andar.unwrap_or(0));
+                let tempo_txt = tempo
+                    .map(|ms| format!("{}m {:02}s", (ms / 1000) / 60, (ms / 1000) % 60))
+                    .unwrap_or_else(|| "—".into());
+                let (alert_title, color) = if is_fail {
+                    (format!("❌ Falha na DG — {}", dg_title), 0xEF4444)
+                } else {
+                    (format!("⚠️ Nota fora de S+ — {}", dg_title), 0xF59E0B)
+                };
+                crate::telegram::send_alert_rich_async(
+                    &st.tg_cfg,
+                    alert_title,
+                    format!(
+                        "Conta: {}\nNota: {} | Mortes: {} | Tempo: {}",
+                        acct_label,
+                        nota.unwrap_or("?"),
+                        mortes,
+                        tempo_txt
+                    ),
+                    color,
+                );
+            }
         }
         return;
     }
@@ -596,59 +760,90 @@ fn process_sse(conn: &Connection, st: &mut ProcessorState, data: &Value, capture
                 params![cid, pid, ts, andar, is_k, ok, nota, rxp, rouro, itens_str],
             );
 
-            // Alerta DG unificado (Kuudra / Catacumbas)
-            let want_dg = st.tg_cfg.lock().map(|g| g.enabled && g.alert_dg).unwrap_or(false);
+            // Alerta DG inteligente (v2.8.0):
+            // - Kuudra: apenas equipamentos/armaduras raras
+            // - Catacumbas: armas, armaduras, itens raros e essências
+            // - Em ambos: falha (ok == 0) ou nota fora de S+
+            // - Runs normais S+ sem drop relevante ficam silenciosas!
+            let want_dg = st.tg_cfg.lock().map(|g| g.any_channel_enabled() && g.alert_dg).unwrap_or(false);
             if want_dg {
-                let raw_a = andar.unwrap_or(0);
-                let title = if is_k != 0 {
-                    let ka = if raw_a > 10 { raw_a - 10 } else { raw_a };
-                    let tier = match ka {
-                        1 => " (Básico)",
-                        2 => " (Quente)",
-                        3 => " (Ardente)",
-                        4 => " (Feroz)",
-                        5 => " (Infernal)",
-                        _ => "",
-                    };
-                    format!("Kuudra Andar {}{}", ka, tier)
-                } else {
-                    format!("Catacumbas Andar {}", raw_a)
-                };
-                let ouro_fmt = if rouro >= 1_000_000.0 {
-                    format!("{:.2}M", rouro / 1_000_000.0)
-                } else if rouro >= 1_000.0 {
-                    format!("{:.1}K", rouro / 1_000.0)
-                } else {
-                    format!("{:.0}", rouro)
-                };
-                let st_ic = if ok != 0 { "✅" } else { "❌" };
-                let loot_list: Vec<String> = merged
+                let relevant_drops: Vec<String> = merged
                     .iter()
                     .filter_map(|(k, v)| {
                         let q = v.as_f64().unwrap_or(0.0);
-                        if q > 0.0 {
+                        if q <= 0.0 {
+                            return None;
+                        }
+                        let keep = if is_k != 0 {
+                            is_kuudra_relevant_drop(k)
+                        } else {
+                            is_catacumba_relevant_drop(k)
+                        };
+                        if keep {
                             Some(format!("{}x {}", q as i64, fmt_item_name(k, &st.names_cache)))
                         } else {
                             None
                         }
                     })
-                    .take(8)
+                    .take(10)
                     .collect();
-                let loot_txt = if loot_list.is_empty() { "Sem itens".into() } else { loot_list.join(", ") };
-                crate::telegram::send_alert_async(
-                    &st.tg_cfg,
-                    format!(
-                        "{} Alerta DG — {}\nNota: {} | Ouro: {}\nLoot: {}",
-                        st_ic,
-                        title,
+
+                let is_fail = ok == 0;
+                let is_bad_grade = is_nota_below_s_plus(nota);
+                let has_drop = !relevant_drops.is_empty();
+
+                if has_drop || ((is_fail || is_bad_grade) && !st.alerted_run_ids.contains(cid)) {
+                    if st.alerted_run_ids.len() > 500 {
+                        st.alerted_run_ids.clear();
+                    }
+                    st.alerted_run_ids.insert(cid.to_string());
+
+                    let dg_title = format_dg_title(is_k, andar.unwrap_or(0));
+                    let ouro_fmt = if rouro >= 1_000_000.0 {
+                        format!("{:.2}M", rouro / 1_000_000.0)
+                    } else if rouro >= 1_000.0 {
+                        format!("{:.1}K", rouro / 1_000.0)
+                    } else {
+                        format!("{:.0}", rouro)
+                    };
+
+                    let (alert_title, color) = if has_drop {
+                        (format!("🎁 Drop na DG — {}", dg_title), 0xEAB308)
+                    } else if is_fail {
+                        (format!("❌ Falha na DG — {}", dg_title), 0xEF4444)
+                    } else {
+                        (format!("⚠️ Nota fora de S+ — {}", dg_title), 0xF59E0B)
+                    };
+
+                    let mut body = format!(
+                        "Conta: {}\nNota: {} | Ouro: {}",
+                        acct_label,
                         nota.unwrap_or("?"),
-                        ouro_fmt,
-                        loot_txt
-                    ),
-                );
+                        ouro_fmt
+                    );
+                    if has_drop {
+                        body.push_str(&format!("\nDrops: {}", relevant_drops.join(", ")));
+                    }
+                    crate::telegram::send_alert_rich_async(&st.tg_cfg, alert_title, body, color);
+                }
             }
         }
         return;
+    }
+
+    // Detectar avisos/erros SSE de bloqueio de run (sem chave, sem dinheiro, party cancelada)
+    if let Some(err_msg) = extract_error_message(data) {
+        let tl = t.to_lowercase();
+        let is_dg_err_type = tl.contains("erro")
+            || tl.contains("falha")
+            || tl.contains("aviso")
+            || tl.contains("cata")
+            || tl.contains("kuudra")
+            || tl.contains("grupo")
+            || tl.contains("party");
+        if (is_dg_err_type && (tl.contains("erro") || tl.contains("falha"))) || is_run_blocking_text(&err_msg) {
+            maybe_alert_run_block(st, acct_label, &err_msg, captured_at);
+        }
     }
 
     if let Some(item) = data.get("drop").or_else(|| data.get("item")).or_else(|| data.get("peixe")).and_then(|v| v.as_str()) {

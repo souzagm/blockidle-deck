@@ -31,7 +31,7 @@ use wry::{
 };
 
 const HOOK_JS: &str = include_str!("../assets/hook.js");
-const APP_VERSION: &str = "v2.7.1";
+const APP_VERSION: &str = "v2.8.0";
 const TOPBAR_H: u32 = 44;
 const LEFT_W: u32 = 208;
 const RIGHT_W: u32 = 284;
@@ -1553,7 +1553,7 @@ fn main() {
                 last_telem = monitor.collect(&infos, shell_renderer_pid, dpid, &mut game_tabs, do_trim);
 
                 // Watchdog de conta parada / desconectada (> 3 min sem pacotes)
-                let want_off = tg_cfg.lock().map(|g| g.enabled && g.alert_offline).unwrap_or(false);
+                let want_off = tg_cfg.lock().map(|g| g.any_channel_enabled() && g.alert_offline).unwrap_or(false);
                 if want_off {
                     for t in &game_tabs {
                         if let Some(last_ts) = last_pkt_by_tab.get(&t.id) {
@@ -2052,6 +2052,8 @@ fn main() {
                             enabled: v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false),
                             bot_token: v.get("botToken").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
                             chat_id: v.get("chatId").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
+                            discord_enabled: v.get("discordEnabled").and_then(|x| x.as_bool()).unwrap_or(false),
+                            discord_webhook_url: v.get("discordWebhookUrl").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
                             alert_drops: v.get("alertDrops").and_then(|x| x.as_bool()).unwrap_or(true),
                             alert_gems: v.get("alertGems").and_then(|x| x.as_bool()).unwrap_or(true),
                             alert_dg: v.get("alertDg").and_then(|x| x.as_bool()).unwrap_or(true),
@@ -2064,6 +2066,26 @@ fn main() {
                         }
                         modal_open = false;
                         need_layout = true;
+                    }
+                    "test_discord" => {
+                        let url = v.get("webhookUrl").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let p = proxy.clone();
+                        std::thread::spawn(move || {
+                            let title = format!("🎮 BlockIdle Deck (Rust {}) — Discord conectado!", APP_VERSION);
+                            let body = "Alertas configurados: Falhas de Run, Nota fora de S+, Bloqueios (sem chave/ouro), Armaduras no Kuudra e Drops/Essências nas Catacumbas.";
+                            match telegram::send_discord_webhook_sync(&url, &title, body, 0x22C55E) {
+                                Ok(()) => {
+                                    let _ = p.send_event(UserEvent::TgFeedback {
+                                        ok: true,
+                                        msg: "✅ Card de teste enviado! Confira seu canal no Discord.".into(),
+                                        chat_id: None,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = p.send_event(UserEvent::TgFeedback { ok: false, msg: e, chat_id: None });
+                                }
+                            }
+                        });
                     }
                     "detect_tg_chat" => {
                         let tok = v.get("botToken").and_then(|x| x.as_str()).unwrap_or("").to_string();

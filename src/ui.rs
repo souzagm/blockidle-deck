@@ -211,7 +211,7 @@ const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
         <rect x="5" y="4" width="1" height="1" fill="#f5d0fe"/><rect x="6" y="4" width="1" height="1" fill="#a855f7"/><rect x="7" y="4" width="1" height="1" fill="#f5d0fe"/>
       </svg>
       <span>BlockIdle Deck</span>
-      <span id="app-ver-badge" class="brand-badge">RUST v2.7.1</span>
+      <span id="app-ver-badge" class="brand-badge">RUST v2.8.0</span>
     </div>
 
     <button class="btn primary" onclick="openModal(null)">+ Conta</button>
@@ -257,7 +257,7 @@ const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
 
     <div class="sep"></div>
     <button class="btn good" onclick="send({cmd:'gc_all'})" title="Limpa V8 + Trim Working Set sem recarregar">🧹 Otimizar</button>
-    <button id="b-tg" class="btn" onclick="openTgModal()" title="Configurar Bot de Alertas e Consultas no Telegram">✈️ Telegram</button>
+    <button id="b-tg" class="btn" onclick="openTgModal()" title="Configurar Alertas no Discord e Bot do Telegram">🔔 Alertas</button>
 
     <div class="spacer"></div>
     <button id="b-left" class="btn" onclick="send({cmd:'toggle_left'})" title="Mostrar/Ocultar Contas">◀</button>
@@ -409,44 +409,60 @@ const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
           </div>
         </div>
         <div id="ver-footer" style="text-align:center;font-size:10px;color:var(--muted);padding:2px 0 6px;opacity:.85;">
-          BlockIdle Deck · Rust v2.7.1
+          BlockIdle Deck · Rust v2.8.0
         </div>
       </div>
     </aside>
   </div>
 </div>
 
-<!-- MODAL TELEGRAM -->
+<!-- MODAL ALERTAS (DISCORD + TELEGRAM) -->
 <div id="tg-modal-bg" style="position:fixed;inset:0;background:rgba(5,7,12,0.82);display:none;align-items:center;justify-content:center;z-index:1000;">
-  <div class="modal-card" style="width:440px;">
-    <h3>✈️ Bot do Telegram — Alertas & Consultas</h3>
-    <label class="chk-row" style="margin-top:4px;"><input id="tg-en" type="checkbox" /> <b>Ativar Bot do Telegram</b></label>
-    <div class="field">
-      <label>Bot Token (criado em 30s no @BotFather)</label>
-      <input id="tg-tok" type="password" placeholder="123456789:AAF..." />
-    </div>
-    <div class="field">
-      <label>Seu Chat ID (somente você poderá consultar suas contas)</label>
-      <div style="display:flex;gap:6px;">
-        <input id="tg-cid" type="text" placeholder="Ex: 123456789" style="flex:1;" />
-        <button class="btn" onclick="detectTgChat()" title="Mande /start no seu bot e clique aqui">🔍 Detectar</button>
+  <div class="modal-card" style="width:480px;max-height:92vh;overflow-y:auto;">
+    <h3>🔔 Alertas & Bot — Discord + Telegram</h3>
+
+    <div style="background:#0b0f17;border:1px solid #1e293b;border-radius:8px;padding:8px 10px;margin:6px 0;">
+      <label class="chk-row" style="margin:0 0 6px;"><input id="dc-en" type="checkbox" /> <b>🎮 Ativar Alertas no Discord (Webhook)</b></label>
+      <div class="field" style="margin:0;">
+        <label>Webhook URL (Canal → Configurações → Integrações → Webhooks)</label>
+        <div style="display:flex;gap:6px;">
+          <input id="dc-url" type="password" placeholder="https://discord.com/api/webhooks/..." style="flex:1;" />
+          <button class="btn" onclick="testDiscord()" title="Enviar card colorido de teste no Discord">📤 Testar</button>
+        </div>
       </div>
     </div>
-    <div style="font-size:11px;color:var(--muted);margin:8px 0 4px;font-weight:700;">Alertas Automáticos:</div>
+
+    <div style="background:#0b0f17;border:1px solid #1e293b;border-radius:8px;padding:8px 10px;margin:6px 0;">
+      <label class="chk-row" style="margin:0 0 6px;"><input id="tg-en" type="checkbox" /> <b>✈️ Ativar Bot do Telegram (Alertas + Comandos)</b></label>
+      <div class="field" style="margin-bottom:6px;">
+        <label>Bot Token (criado em 30s no @BotFather)</label>
+        <input id="tg-tok" type="password" placeholder="123456789:AAF..." />
+      </div>
+      <div class="field" style="margin:0;">
+        <label>Seu Chat ID (somente você poderá consultar suas contas)</label>
+        <div style="display:flex;gap:6px;">
+          <input id="tg-cid" type="text" placeholder="Ex: 123456789" style="flex:1;" />
+          <button class="btn" onclick="detectTgChat()" title="Mande /start no seu bot e clique aqui">🔍 Detectar</button>
+          <button class="btn" onclick="testTg()" title="Enviar teste no Telegram">📤 Testar</button>
+        </div>
+      </div>
+      <div style="font-size:10px;color:var(--muted);margin-top:6px;">
+        Comandos Telegram: <b>/status</b> · <b>/item</b> &lt;nome&gt; · <b>/skill</b> · <b>/kuudra</b> · <b>/rng</b> · <b>/farm</b> · <b>/ajuda</b>
+      </div>
+    </div>
+
+    <div style="font-size:11px;color:var(--muted);margin:8px 0 4px;font-weight:700;">Alertas Automáticos (enviados para Discord e/ou Telegram ativos):</div>
     <label class="chk-row" style="margin:4px 0;"><input id="tg-drops" type="checkbox" checked /> 🗡️ Drops de Equipamentos & Itens Raros</label>
     <label class="chk-row" style="margin:4px 0;"><input id="tg-gems" type="checkbox" checked /> 💎 Gemas Impecáveis e Perfeitas</label>
-    <label class="chk-row" style="margin:4px 0;"><input id="tg-dg" type="checkbox" checked /> 🔑 Alerta DG (Kuudra / Catacumbas)</label>
+    <label class="chk-row" style="margin:4px 0;"><input id="tg-dg" type="checkbox" checked /> 🔑 Alerta DG Inteligente (Falha, Nota &lt; S+, Bloqueio/Chave/Ouro, Armaduras Kuudra e Drops/Essências Catacumba)</label>
     <label class="chk-row" style="margin:4px 0;"><input id="tg-off" type="checkbox" checked /> ⚠️ Conta Parada / Desconectada (&gt; 3 min)</label>
     <label class="chk-row" style="margin:4px 0 8px;"><input id="tg-maint" type="checkbox" checked /> ⛽ Manutenção (Broca baixa &lt; 1.5K)</label>
-    <div style="font-size:10px;color:var(--muted);background:#0b0f17;border:1px solid #1b2436;border-radius:6px;padding:6px;margin-bottom:8px;">
-      Comandos no chat: <b>/status</b> · <b>/item</b> &lt;nome&gt; · <b>/skill</b> · <b>/kuudra</b> · <b>/farm</b> · <b>/ajuda</b>
-    </div>
+
     <div id="tg-status" style="font-size:11px;min-height:16px;margin-bottom:8px;color:var(--blue);"></div>
     <div style="display:flex;gap:6px;">
-      <button class="btn" onclick="testTg()">📤 Testar</button>
       <div style="flex:1"></div>
       <button class="btn" onclick="closeTgModal()">Cancelar</button>
-      <button class="btn primary" onclick="saveTgModal()">Salvar Telegram</button>
+      <button class="btn primary" onclick="saveTgModal()">Salvar Alertas</button>
     </div>
   </div>
 </div>
@@ -592,8 +608,12 @@ window.__onDeckState = function(st) {
   if (gMode) gMode.value = c.normal_play ? 'normal' : (c.static_mode ? 'static' : 'farm');
   const bTg = document.getElementById('b-tg');
   if (bTg && st.tg) {
-    bTg.classList.toggle('good', !!st.tg.enabled);
-    bTg.textContent = st.tg.enabled ? '✈️ Telegram ON' : '✈️ Telegram';
+    const anyOn = !!(st.tg.enabled || st.tg.discord_enabled);
+    bTg.classList.toggle('good', anyOn);
+    if (st.tg.discord_enabled && st.tg.enabled) bTg.textContent = '🔔 DC+TG ON';
+    else if (st.tg.discord_enabled) bTg.textContent = '🎮 Discord ON';
+    else if (st.tg.enabled) bTg.textContent = '✈️ Telegram ON';
+    else bTg.textContent = '🔔 Alertas';
   }
 
   const gMute = document.getElementById('g-mute');
@@ -729,6 +749,8 @@ function saveModal() {
 
 function openTgModal() {
   const tg = (S && S.tg) ? S.tg : {};
+  document.getElementById('dc-en').checked = !!tg.discord_enabled;
+  document.getElementById('dc-url').value = tg.discord_webhook_url || '';
   document.getElementById('tg-en').checked = !!tg.enabled;
   document.getElementById('tg-tok').value = tg.bot_token || '';
   document.getElementById('tg-cid').value = tg.chat_id || '';
@@ -750,8 +772,12 @@ function detectTgChat() {
   send({cmd:'detect_tg_chat', botToken: document.getElementById('tg-tok').value});
 }
 function testTg() {
-  document.getElementById('tg-status').textContent = 'Enviando mensagem de teste...';
+  document.getElementById('tg-status').textContent = 'Enviando mensagem de teste no Telegram...';
   send({cmd:'test_tg', botToken: document.getElementById('tg-tok').value, chatId: document.getElementById('tg-cid').value});
+}
+function testDiscord() {
+  document.getElementById('tg-status').textContent = 'Enviando card de teste no Discord...';
+  send({cmd:'test_discord', webhookUrl: document.getElementById('dc-url').value});
 }
 function saveTgModal() {
   send({
@@ -759,6 +785,8 @@ function saveTgModal() {
     enabled: document.getElementById('tg-en').checked,
     botToken: document.getElementById('tg-tok').value,
     chatId: document.getElementById('tg-cid').value,
+    discordEnabled: document.getElementById('dc-en').checked,
+    discordWebhookUrl: document.getElementById('dc-url').value,
     alertDrops: document.getElementById('tg-drops').checked,
     alertGems: document.getElementById('tg-gems').checked,
     alertDg: document.getElementById('tg-dg').checked,

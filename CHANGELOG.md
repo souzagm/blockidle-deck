@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.8.0] - 2026-12-03
+### Adicionado
+- **Suporte Híbrido Discord Webhook + Telegram:** envio nativo via `WinHTTP` (0 KB extra de RAM) de **cards/embeds coloridos** para canais do Discord, podendo usar só Discord, só Telegram (com comandos `/status`, `/item`, `/rng`, etc.) ou ambos ao mesmo tempo.
+- **Detector de Bloqueios/Erros de Run:** captura passiva de erros HTTP/SSE (alguém sem chave, sem dinheiro/ouro, party cancelada ou erro que impede continuar a run) com anti-spam de 60 segundos.
+### Melhorado
+- **Alertas de DG (Kuudra & Catacumbas) sem spam:** runs concluídas com nota `S+` e sem drop relevante ficam silenciosas; o bot só alerta quando houver **Falha (`ok: false`)**, **Nota fora de `S+`**, **Bloqueio de continuação**, **Armaduras/Equipamentos no Kuudra** ou **Armas, Armaduras, Itens Raros e Essências nas Catacumbas**.
+
 ## [v2.7.1] - 2026-12-01
 ### Corrigido
 - Corrigido bug onde clicar nos botões internos da aba Craft (`Favorito`, `+`, `-`, `1`, `5`, `10`, `64`, `Máx`, categorias) saía da aba Craft (isolados em classe `craft-btn` e listener restrito a `nav.tabs .tab[data-tab]`).

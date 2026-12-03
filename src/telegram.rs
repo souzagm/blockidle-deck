@@ -18,6 +18,10 @@ pub struct TelegramConfig {
     pub bot_token: String,
     #[serde(default)]
     pub chat_id: String,
+    #[serde(default)]
+    pub discord_enabled: bool,
+    #[serde(default)]
+    pub discord_webhook_url: String,
     #[serde(default = "default_true")]
     pub alert_drops: bool,
     #[serde(default = "default_true")]
@@ -30,12 +34,26 @@ pub struct TelegramConfig {
     pub alert_maint: bool,
 }
 
+impl TelegramConfig {
+    pub fn tg_ready(&self) -> bool {
+        self.enabled && !self.bot_token.trim().is_empty() && !self.chat_id.trim().is_empty()
+    }
+    pub fn discord_ready(&self) -> bool {
+        self.discord_enabled && !self.discord_webhook_url.trim().is_empty()
+    }
+    pub fn any_channel_enabled(&self) -> bool {
+        self.tg_ready() || self.discord_ready()
+    }
+}
+
 impl Default for TelegramConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             bot_token: String::new(),
             chat_id: String::new(),
+            discord_enabled: false,
+            discord_webhook_url: String::new(),
             alert_drops: true,
             alert_gems: true,
             alert_dg: true,
@@ -64,23 +82,29 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn winhttp_request(method: &str, path: &str, body_json: Option<&str>, recv_timeout_ms: i32) -> Result<String, String> {
+fn winhttp_request_host(
+    host_str: &str,
+    method: &str,
+    path: &str,
+    body_json: Option<&str>,
+    recv_timeout_ms: i32,
+) -> Result<(u32, String), String> {
     use windows_sys::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-        WinHttpQueryDataAvailable, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
         WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_FLAG_SECURE,
+        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
     unsafe {
-        let ua = to_wide("BlockIdleDeck/2.3");
+        let ua = to_wide("BlockIdleDeck/2.8");
         let h_sess = WinHttpOpen(ua.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, ptr::null(), ptr::null(), 0);
         if h_sess.is_null() {
             return Err("WinHttpOpen falhou".into());
         }
         let _ = WinHttpSetTimeouts(h_sess, 8000, 8000, 10000, recv_timeout_ms);
 
-        let host = to_wide("api.telegram.org");
+        let host = to_wide(host_str);
         let h_conn = WinHttpConnect(h_sess, host.as_ptr(), 443, 0);
         if h_conn.is_null() {
             WinHttpCloseHandle(h_sess);
@@ -116,8 +140,19 @@ fn winhttp_request(method: &str, path: &str, body_json: Option<&str>, recv_timeo
             WinHttpCloseHandle(h_req);
             WinHttpCloseHandle(h_conn);
             WinHttpCloseHandle(h_sess);
-            return Err("Falha na requisição HTTPS para Telegram".into());
+            return Err(format!("Falha na requisição HTTPS para {}", host_str));
         }
+
+        let mut status: u32 = 0;
+        let mut status_sz: u32 = std::mem::size_of::<u32>() as u32;
+        let _ = WinHttpQueryHeaders(
+            h_req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            ptr::null(),
+            (&mut status as *mut u32) as *mut core::ffi::c_void,
+            &mut status_sz,
+            ptr::null_mut(),
+        );
 
         let mut out = Vec::new();
         loop {
@@ -137,8 +172,13 @@ fn winhttp_request(method: &str, path: &str, body_json: Option<&str>, recv_timeo
         WinHttpCloseHandle(h_conn);
         WinHttpCloseHandle(h_sess);
 
-        Ok(String::from_utf8_lossy(&out).to_string())
+        Ok((status, String::from_utf8_lossy(&out).to_string()))
     }
+}
+
+fn winhttp_request(method: &str, path: &str, body_json: Option<&str>, recv_timeout_ms: i32) -> Result<String, String> {
+    let (_status, body) = winhttp_request_host("api.telegram.org", method, path, body_json, recv_timeout_ms)?;
+    Ok(body)
 }
 
 pub fn send_text_sync(bot_token: &str, chat_id: &str, text: &str) -> Result<(), String> {
@@ -160,17 +200,90 @@ pub fn send_text_sync(bot_token: &str, chat_id: &str, text: &str) -> Result<(), 
     }
 }
 
-pub fn send_alert_async(shared_cfg: &Arc<Mutex<TelegramConfig>>, text: String) {
+pub fn send_discord_webhook_sync(webhook_url: &str, title: &str, description: &str, color: u32) -> Result<(), String> {
+    let raw = webhook_url.trim();
+    if raw.is_empty() {
+        return Err("Cole a URL do Webhook do Discord primeiro".into());
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| "URL do Webhook inválida".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("O Webhook do Discord precisa usar https://".into());
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let valid_host = host == "discord.com"
+        || host == "discordapp.com"
+        || host.ends_with(".discord.com")
+        || host.ends_with(".discordapp.com");
+    if !valid_host || !parsed.path().starts_with("/api/webhooks/") {
+        return Err("URL não parece ser um Webhook oficial do Discord (/api/webhooks/...)".into());
+    }
+    let mut path_q = parsed.path().to_string();
+    if let Some(q) = parsed.query() {
+        path_q.push('?');
+        path_q.push_str(q);
+    }
+    let payload = json!({
+        "username": "BlockIdle Deck",
+        "embeds": [{
+            "title": title,
+            "description": description,
+            "color": color,
+            "footer": { "text": "BlockIdle Deck (Rust)" }
+        }]
+    })
+    .to_string();
+    let (status, resp) = winhttp_request_host(host, "POST", &path_q, Some(&payload), 12000)?;
+    if (200..=299).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!("Discord retornou HTTP {}: {}", status, &resp[..resp.len().min(180)]))
+    }
+}
+
+fn infer_embed_color(text: &str) -> u32 {
+    if text.starts_with('❌') || text.starts_with('💥') || text.starts_with('🚨') {
+        0xEF4444 // Vermelho (Falha / Erro / Crash)
+    } else if text.starts_with('⚠') || text.starts_with('⛽') {
+        0xF59E0B // Laranja (Aviso / Nota < S+ / Offline / Manutenção)
+    } else if text.starts_with('💎') {
+        0xA855F7 // Roxo (Gema Rara)
+    } else if text.starts_with('🗡') || text.starts_with('🎁') {
+        0xEAB308 // Dourado (Equipamento / Drop Raro)
+    } else {
+        0x3B82F6 // Azul padrão
+    }
+}
+
+pub fn send_alert_rich_async(shared_cfg: &Arc<Mutex<TelegramConfig>>, title: String, body: String, color: u32) {
     let cfg = match shared_cfg.lock() {
         Ok(g) => g.clone(),
         Err(_) => return,
     };
-    if !cfg.enabled || cfg.bot_token.trim().is_empty() || cfg.chat_id.trim().is_empty() {
+    if !cfg.any_channel_enabled() {
         return;
     }
     std::thread::spawn(move || {
-        let _ = send_text_sync(&cfg.bot_token, &cfg.chat_id, &text);
+        if cfg.tg_ready() {
+            let full = if body.is_empty() {
+                title.clone()
+            } else {
+                format!("{}\n{}", title, body)
+            };
+            let _ = send_text_sync(&cfg.bot_token, &cfg.chat_id, &full);
+        }
+        if cfg.discord_ready() {
+            let _ = send_discord_webhook_sync(&cfg.discord_webhook_url, &title, &body, color);
+        }
     });
+}
+
+pub fn send_alert_async(shared_cfg: &Arc<Mutex<TelegramConfig>>, text: String) {
+    let color = infer_embed_color(&text);
+    let (title, body) = match text.split_once('\n') {
+        Some((t, b)) => (t.to_string(), b.to_string()),
+        None => (text, String::new()),
+    };
+    send_alert_rich_async(shared_cfg, title, body, color);
 }
 
 pub fn detect_chat_id(bot_token: &str) -> Result<(String, String), String> {
