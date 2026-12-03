@@ -107,12 +107,44 @@ fn format_dg_title(is_k: i64, raw_a: i64) -> String {
     }
 }
 
-fn extract_error_message(data: &Value) -> Option<String> {
-    for key in ["erro", "error", "motivo", "mensagem", "msg", "aviso", "texto", "reason", "detail", "message"] {
+fn is_chat_packet(url: &str, sse_type: &str, data: &Value) -> bool {
+    let ul = url.to_lowercase();
+    if ul.contains("/chat") || ul.contains("/mensagem") || ul.contains("/sussurro") {
+        return true;
+    }
+    let tl = sse_type.to_lowercase();
+    if tl.contains("chat") || tl.contains("sussurro") || tl.contains("whisper") || tl == "pm" || tl.contains("fala") {
+        return true;
+    }
+    let has_explicit_err = data.get("erro").is_some()
+        || data.get("error").is_some()
+        || data.get("ok").and_then(|v| v.as_bool()) == Some(false);
+    if !has_explicit_err {
+        for sender_key in ["autor", "de", "remetente", "nick", "jogador", "sender", "from"] {
+            if data.get(sender_key).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_error_message(data: &Value, allow_generic_msg: bool) -> Option<String> {
+    for key in ["erro", "error", "motivo", "reason", "detail"] {
         if let Some(s) = data.get(key).and_then(|v| v.as_str()) {
             let t = s.trim();
             if !t.is_empty() {
                 return Some(t.to_string());
+            }
+        }
+    }
+    if allow_generic_msg {
+        for key in ["mensagem", "msg", "aviso", "message"] {
+            if let Some(s) = data.get(key).and_then(|v| v.as_str()) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
             }
         }
     }
@@ -146,7 +178,8 @@ fn maybe_alert_run_block(st: &mut ProcessorState, acct_label: &str, reason: &str
     let norm_reason: String = reason.trim().to_lowercase().chars().take(80).collect();
     let key = format!("{}|{}", acct_label, norm_reason);
     let last = st.last_run_err_by_key.get(&key).copied().unwrap_or(0);
-    if captured_at - last < 60_000 {
+    // Cooldown de 10 minutos apenas para o MESMO motivo repetido (outros avisos passam na hora)
+    if captured_at - last < 600_000 {
         return;
     }
     if st.last_run_err_by_key.len() > 200 {
@@ -585,7 +618,7 @@ fn ingest_packet(conn: &Connection, st: &mut ProcessorState, pkt: &Value) {
     }
 
     // Detectar erros HTTP em rotas de DG / Kuudra / Party (sem chave, sem dinheiro, bloqueios)
-    if transport == "fetch" || transport == "xhr" {
+    if (transport == "fetch" || transport == "xhr") && !is_chat_packet(url, "", data) {
         let status = pkt.get("status").and_then(|v| v.as_i64()).unwrap_or(200);
         let url_l = url.to_lowercase();
         let is_dg_url = url_l.contains("/catacumba")
@@ -596,13 +629,14 @@ fn ingest_packet(conn: &Connection, st: &mut ProcessorState, pkt: &Value) {
             || url_l.contains("/corrida")
             || url_l.contains("/dungeon");
         let ok_false = data.get("ok").and_then(|v| v.as_bool()) == Some(false);
-        if let Some(err_msg) = extract_error_message(data) {
-            let has_err_field = data.get("erro").is_some() || data.get("error").is_some();
-            if (is_dg_url && (status >= 400 || ok_false || has_err_field))
-                || ((status >= 400 || ok_false || has_err_field) && is_run_blocking_text(&err_msg))
-            {
-                let disp = if !acct_name.is_empty() { acct_name } else { "Conta" };
-                maybe_alert_run_block(st, disp, &err_msg, captured_at);
+        let has_err_field = data.get("erro").is_some() || data.get("error").is_some();
+        let is_err_resp = status >= 400 || ok_false || has_err_field;
+        if is_err_resp {
+            if let Some(err_msg) = extract_error_message(data, true) {
+                if is_dg_url || is_run_blocking_text(&err_msg) {
+                    let disp = if !acct_name.is_empty() { acct_name } else { "Conta" };
+                    maybe_alert_run_block(st, disp, &err_msg, captured_at);
+                }
             }
         }
     }
@@ -638,6 +672,9 @@ fn process_sse(conn: &Connection, st: &mut ProcessorState, data: &Value, capture
     }
 
     if t == "cataFoto" {
+        // Nova run ativa: reseta cooldown de bloqueios anteriores desta conta
+        let prefix = format!("{}|", acct_label);
+        st.last_run_err_by_key.retain(|k, _| !k.starts_with(&prefix));
         if let (Some(cid), Some(foto)) = (data.get("corrida").and_then(|v| v.as_str()), data.get("foto")) {
             let andar = foto.get("andar").and_then(|v| v.as_i64());
             let mut map = HashMap::new();
@@ -831,18 +868,16 @@ fn process_sse(conn: &Connection, st: &mut ProcessorState, data: &Value, capture
         return;
     }
 
-    // Detectar avisos/erros SSE de bloqueio de run (sem chave, sem dinheiro, party cancelada)
-    if let Some(err_msg) = extract_error_message(data) {
+    // Detectar avisos/erros SSE de bloqueio de run (ignorando 100% mensagens de chat!)
+    if !is_chat_packet("", t, data) {
         let tl = t.to_lowercase();
-        let is_dg_err_type = tl.contains("erro")
-            || tl.contains("falha")
-            || tl.contains("aviso")
-            || tl.contains("cata")
-            || tl.contains("kuudra")
-            || tl.contains("grupo")
-            || tl.contains("party");
-        if (is_dg_err_type && (tl.contains("erro") || tl.contains("falha"))) || is_run_blocking_text(&err_msg) {
-            maybe_alert_run_block(st, acct_label, &err_msg, captured_at);
+        let ok_false = data.get("ok").and_then(|v| v.as_bool()) == Some(false);
+        let is_explicit_err_type = tl.contains("erro") || tl.contains("falha");
+        let allow_generic = ok_false || is_explicit_err_type;
+        if let Some(err_msg) = extract_error_message(data, allow_generic) {
+            if is_explicit_err_type || ok_false || is_run_blocking_text(&err_msg) {
+                maybe_alert_run_block(st, acct_label, &err_msg, captured_at);
+            }
         }
     }
 

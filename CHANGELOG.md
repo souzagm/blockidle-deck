@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.8.1] - 2026-12-03
+### Corrigido
+- Blindado o detector de erros de run contra mensagens de chat do jogo/grupo (eliminando falsos positivos de texto de jogadores).
+- Cooldown anti-spam para o **mesmo erro repetido** ajustado de 1 min para **10 minutos** (com reset automático ao iniciar nova run; outros avisos diferentes continuam chegando imediatamente).
+### Melhorado
+- No modal **🔔 Alertas**, colar uma URL válida de Webhook do Discord agora marca automaticamente a caixinha **Ativar Alertas no Discord**.
+
 ## [v2.8.0] - 2026-12-03
 ### Adicionado
 - **Suporte Híbrido Discord Webhook + Telegram:** envio nativo via `WinHTTP` (0 KB extra de RAM) de **cards/embeds coloridos** para canais do Discord, podendo usar só Discord, só Telegram (com comandos `/status`, `/item`, `/rng`, etc.) ou ambos ao mesmo tempo.
