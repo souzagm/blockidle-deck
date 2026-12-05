@@ -2,6 +2,10 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.8.2] - 2026-12-05
+### Adicionado
+- **Menção (`@ping`) no Discord para alertas importantes:** novo campo opcional no modal **🔔 Alertas** para informar seu ID de usuário do Discord (ou `@everyone`), marcando você automaticamente com notificação sonora em **Drops de Equipamentos/DG**, **Gemas Raras**, **Falhas de Run**, **Nota < S+**, **Bloqueios (sem chave/ouro)**, **Crash** e **Conta Offline**.
+
 ## [v2.8.1] - 2026-12-03
 ### Corrigido
 - Blindado o detector de erros de run contra mensagens de chat do jogo/grupo (eliminando falsos positivos de texto de jogadores).

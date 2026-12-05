@@ -22,6 +22,8 @@ pub struct TelegramConfig {
     pub discord_enabled: bool,
     #[serde(default)]
     pub discord_webhook_url: String,
+    #[serde(default)]
+    pub discord_mention_id: String,
     #[serde(default = "default_true")]
     pub alert_drops: bool,
     #[serde(default = "default_true")]
@@ -54,6 +56,7 @@ impl Default for TelegramConfig {
             chat_id: String::new(),
             discord_enabled: false,
             discord_webhook_url: String::new(),
+            discord_mention_id: String::new(),
             alert_drops: true,
             alert_gems: true,
             alert_dg: true,
@@ -200,7 +203,39 @@ pub fn send_text_sync(bot_token: &str, chat_id: &str, text: &str) -> Result<(), 
     }
 }
 
-pub fn send_discord_webhook_sync(webhook_url: &str, title: &str, description: &str, color: u32) -> Result<(), String> {
+fn format_discord_mention(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.starts_with("<@") || t == "@everyone" || t == "@here" {
+        return Some(t.to_string());
+    }
+    let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 15 {
+        Some(format!("<@{}>", digits))
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn is_important_alert_title(title: &str) -> bool {
+    title.starts_with('❌')
+        || title.starts_with('🚨')
+        || title.starts_with('💥')
+        || title.starts_with('⚠')
+        || title.starts_with('🎁')
+        || title.starts_with('🗡')
+        || title.starts_with('💎')
+}
+
+pub fn send_discord_webhook_sync(
+    webhook_url: &str,
+    title: &str,
+    description: &str,
+    color: u32,
+    mention_id: Option<&str>,
+) -> Result<(), String> {
     let raw = webhook_url.trim();
     if raw.is_empty() {
         return Err("Cole a URL do Webhook do Discord primeiro".into());
@@ -222,7 +257,8 @@ pub fn send_discord_webhook_sync(webhook_url: &str, title: &str, description: &s
         path_q.push('?');
         path_q.push_str(q);
     }
-    let payload = json!({
+    let mention_str = mention_id.and_then(format_discord_mention);
+    let mut obj = json!({
         "username": "BlockIdle Deck",
         "embeds": [{
             "title": title,
@@ -230,8 +266,14 @@ pub fn send_discord_webhook_sync(webhook_url: &str, title: &str, description: &s
             "color": color,
             "footer": { "text": "BlockIdle Deck (Rust)" }
         }]
-    })
-    .to_string();
+    });
+    if let Some(m) = mention_str {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("content".into(), json!(m));
+            map.insert("allowed_mentions".into(), json!({ "parse": ["users", "roles", "everyone"] }));
+        }
+    }
+    let payload = obj.to_string();
     let (status, resp) = winhttp_request_host(host, "POST", &path_q, Some(&payload), 12000)?;
     if (200..=299).contains(&status) {
         Ok(())
@@ -272,7 +314,12 @@ pub fn send_alert_rich_async(shared_cfg: &Arc<Mutex<TelegramConfig>>, title: Str
             let _ = send_text_sync(&cfg.bot_token, &cfg.chat_id, &full);
         }
         if cfg.discord_ready() {
-            let _ = send_discord_webhook_sync(&cfg.discord_webhook_url, &title, &body, color);
+            let mention = if is_important_alert_title(&title) && !cfg.discord_mention_id.trim().is_empty() {
+                Some(cfg.discord_mention_id.as_str())
+            } else {
+                None
+            };
+            let _ = send_discord_webhook_sync(&cfg.discord_webhook_url, &title, &body, color, mention);
         }
     });
 }

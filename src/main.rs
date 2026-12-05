@@ -31,7 +31,7 @@ use wry::{
 };
 
 const HOOK_JS: &str = include_str!("../assets/hook.js");
-const APP_VERSION: &str = "v2.8.1";
+const APP_VERSION: &str = "v2.8.2";
 const TOPBAR_H: u32 = 44;
 const LEFT_W: u32 = 208;
 const RIGHT_W: u32 = 284;
@@ -2054,6 +2054,7 @@ fn main() {
                             chat_id: v.get("chatId").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
                             discord_enabled: v.get("discordEnabled").and_then(|x| x.as_bool()).unwrap_or(false),
                             discord_webhook_url: v.get("discordWebhookUrl").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
+                            discord_mention_id: v.get("discordMentionId").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
                             alert_drops: v.get("alertDrops").and_then(|x| x.as_bool()).unwrap_or(true),
                             alert_gems: v.get("alertGems").and_then(|x| x.as_bool()).unwrap_or(true),
                             alert_dg: v.get("alertDg").and_then(|x| x.as_bool()).unwrap_or(true),
@@ -2069,11 +2070,13 @@ fn main() {
                     }
                     "test_discord" => {
                         let url = v.get("webhookUrl").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let mention = v.get("mentionId").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
                         let p = proxy.clone();
                         std::thread::spawn(move || {
                             let title = format!("🎮 BlockIdle Deck (Rust {}) — Discord conectado!", APP_VERSION);
                             let body = "Alertas configurados: Falhas de Run, Nota fora de S+, Bloqueios (sem chave/ouro), Armaduras no Kuudra e Drops/Essências nas Catacumbas.";
-                            match telegram::send_discord_webhook_sync(&url, &title, body, 0x22C55E) {
+                            let m_opt = if mention.is_empty() { None } else { Some(mention.as_str()) };
+                            match telegram::send_discord_webhook_sync(&url, &title, body, 0x22C55E, m_opt) {
                                 Ok(()) => {
                                     let _ = p.send_event(UserEvent::TgFeedback {
                                         ok: true,

@@ -211,7 +211,7 @@ const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
         <rect x="5" y="4" width="1" height="1" fill="#f5d0fe"/><rect x="6" y="4" width="1" height="1" fill="#a855f7"/><rect x="7" y="4" width="1" height="1" fill="#f5d0fe"/>
       </svg>
       <span>BlockIdle Deck</span>
-      <span id="app-ver-badge" class="brand-badge">RUST v2.8.1</span>
+      <span id="app-ver-badge" class="brand-badge">RUST v2.8.2</span>
     </div>
 
     <button class="btn primary" onclick="openModal(null)">+ Conta</button>
@@ -409,7 +409,7 @@ const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
           </div>
         </div>
         <div id="ver-footer" style="text-align:center;font-size:10px;color:var(--muted);padding:2px 0 6px;opacity:.85;">
-          BlockIdle Deck · Rust v2.8.1
+          BlockIdle Deck · Rust v2.8.2
         </div>
       </div>
     </aside>
@@ -423,12 +423,16 @@ const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
 
     <div style="background:#0b0f17;border:1px solid #1e293b;border-radius:8px;padding:8px 10px;margin:6px 0;">
       <label class="chk-row" style="margin:0 0 6px;"><input id="dc-en" type="checkbox" /> <b>🎮 Ativar Alertas no Discord (Webhook)</b></label>
-      <div class="field" style="margin:0;">
+      <div class="field" style="margin:0 0 6px;">
         <label>Webhook URL (Canal → Configurações → Integrações → Webhooks)</label>
         <div style="display:flex;gap:6px;">
           <input id="dc-url" type="password" placeholder="https://discord.com/api/webhooks/..." style="flex:1;" oninput="if(this.value.includes('/api/webhooks/')) document.getElementById('dc-en').checked=true;" />
           <button class="btn" onclick="testDiscord()" title="Enviar card colorido de teste no Discord">📤 Testar</button>
         </div>
+      </div>
+      <div class="field" style="margin:0;">
+        <label>Marcar Usuário (Ping em Drops, Falhas e Bloqueios — opcional)</label>
+        <input id="dc-uid" type="text" placeholder="Seu ID do Discord (ex: 123456789012345678) ou @everyone" />
       </div>
     </div>
 
@@ -751,6 +755,7 @@ function openTgModal() {
   const tg = (S && S.tg) ? S.tg : {};
   document.getElementById('dc-en').checked = !!tg.discord_enabled;
   document.getElementById('dc-url').value = tg.discord_webhook_url || '';
+  document.getElementById('dc-uid').value = tg.discord_mention_id || '';
   document.getElementById('tg-en').checked = !!tg.enabled;
   document.getElementById('tg-tok').value = tg.bot_token || '';
   document.getElementById('tg-cid').value = tg.chat_id || '';
@@ -777,7 +782,11 @@ function testTg() {
 }
 function testDiscord() {
   document.getElementById('tg-status').textContent = 'Enviando card de teste no Discord...';
-  send({cmd:'test_discord', webhookUrl: document.getElementById('dc-url').value});
+  send({
+    cmd: 'test_discord',
+    webhookUrl: document.getElementById('dc-url').value,
+    mentionId: document.getElementById('dc-uid').value
+  });
 }
 function saveTgModal() {
   send({
@@ -787,6 +796,7 @@ function saveTgModal() {
     chatId: document.getElementById('tg-cid').value,
     discordEnabled: document.getElementById('dc-en').checked,
     discordWebhookUrl: document.getElementById('dc-url').value,
+    discordMentionId: document.getElementById('dc-uid').value,
     alertDrops: document.getElementById('tg-drops').checked,
     alertGems: document.getElementById('tg-gems').checked,
     alertDg: document.getElementById('tg-dg').checked,
