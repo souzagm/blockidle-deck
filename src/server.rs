@@ -34,6 +34,9 @@ struct ProcessorState {
     last_maint_by_pid: HashMap<String, i64>,
     alerted_run_ids: HashSet<String>,
     last_run_err_by_key: HashMap<String, i64>,
+    last_snap_by_pid: HashMap<String, (i64, i64)>,
+    last_prune_at: i64,
+    db_path: PathBuf,
     names_cache: HashMap<String, String>,
     tg_cfg: Arc<Mutex<crate::telegram::TelegramConfig>>,
 }
@@ -212,6 +215,7 @@ pub fn start_embedded_server(
             Err(_) => return,
         };
         init_db(&conn);
+        prune_database(&conn, &db_path, true);
 
         let names_cache = load_names_map(&conn);
         let mut proc_state = ProcessorState {
@@ -223,6 +227,9 @@ pub fn start_embedded_server(
             last_maint_by_pid: HashMap::new(),
             alerted_run_ids: HashSet::new(),
             last_run_err_by_key: HashMap::new(),
+            last_snap_by_pid: HashMap::new(),
+            last_prune_at: now_ms(),
+            db_path: db_path.clone(),
             names_cache,
             tg_cfg,
         };
@@ -375,6 +382,7 @@ fn init_db(conn: &Connection) {
            recorded_at INTEGER NOT NULL,
            area TEXT, event_type TEXT NOT NULL, item_id TEXT NOT NULL, qty REAL NOT NULL, xp REAL DEFAULT 0
          );
+         CREATE INDEX IF NOT EXISTS idx_farm_events_recorded_at ON farm_events(recorded_at);
          CREATE TABLE IF NOT EXISTS bazar_prices (
            item_id TEXT PRIMARY KEY,
            compra REAL, venda REAL, volume REAL, updated_at INTEGER NOT NULL
@@ -390,6 +398,7 @@ fn init_db(conn: &Connection) {
            area TEXT, weapon_id TEXT, dano REAL NOT NULL,
            critico INTEGER NOT NULL DEFAULT 0, is_magic INTEGER NOT NULL DEFAULT 0, is_bow INTEGER NOT NULL DEFAULT 0
          );
+         CREATE INDEX IF NOT EXISTS idx_combat_hits_recorded_at ON combat_hits(recorded_at);
          CREATE TABLE IF NOT EXISTS dungeon_runs (
            corrida_id TEXT PRIMARY KEY,
            player_id TEXT,
@@ -425,6 +434,30 @@ fn init_db(conn: &Connection) {
                 }
             }
             let _ = conn.execute("COMMIT", []);
+        }
+    }
+}
+
+fn prune_database(conn: &Connection, db_path: &PathBuf, allow_vacuum: bool) {
+    let now = now_ms();
+    let cutoff_48h = now - 48 * 3_600_000;
+    let cutoff_7d = now - 7 * 24 * 3_600_000;
+
+    let _ = conn.execute("DELETE FROM raw_packets", []);
+    let _ = conn.execute(
+        "DELETE FROM state_snapshots
+         WHERE captured_at < ?1
+           AND id NOT IN (SELECT MAX(id) FROM state_snapshots GROUP BY player_id)",
+        params![cutoff_48h],
+    );
+    let _ = conn.execute("DELETE FROM farm_events WHERE recorded_at < ?1", params![cutoff_7d]);
+    let _ = conn.execute("DELETE FROM combat_hits WHERE recorded_at < ?1", params![cutoff_7d]);
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+    if allow_vacuum {
+        let size_bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+        if size_bytes > 80 * 1024 * 1024 {
+            let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
         }
     }
 }
@@ -499,11 +532,49 @@ fn ingest_packet(conn: &Connection, st: &mut ProcessorState, pkt: &Value) {
         let vel = estado.get("velocidade").and_then(|v| v.as_f64());
         let est_str = serde_json::to_string(estado).unwrap_or_default();
 
-        let _ = conn.execute(
-            "INSERT INTO state_snapshots (player_id, captured_at, source_url, area, camada, bosque, ouro, banco_saldo, magic_find, velocidade, estado_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![eid, captured_at, url, area, camada, bosque, ouro, banco, mf, vel, est_str],
-        );
+        // Throttle inteligente (60s): atualiza a linha mais recente no lugar para manter 100% tempo real
+        // no Dashboard/Telegram, inserindo novo registro histórico apenas a cada 60s por conta.
+        let mut updated_in_place = false;
+        if let Some(ref p) = eid {
+            if let Some(&(row_id, inserted_at)) = st.last_snap_by_pid.get(p) {
+                if captured_at - inserted_at < 60_000 {
+                    if conn
+                        .execute(
+                            "UPDATE state_snapshots
+                             SET captured_at=?1, source_url=?2, area=?3, camada=?4, bosque=?5,
+                                 ouro=?6, banco_saldo=?7, magic_find=?8, velocidade=?9, estado_json=?10
+                             WHERE id=?11",
+                            params![captured_at, url, area, camada, bosque, ouro, banco, mf, vel, est_str, row_id],
+                        )
+                        .unwrap_or(0)
+                        > 0
+                    {
+                        updated_in_place = true;
+                    }
+                }
+            }
+        }
+        if !updated_in_place {
+            if conn
+                .execute(
+                    "INSERT INTO state_snapshots (player_id, captured_at, source_url, area, camada, bosque, ouro, banco_saldo, magic_find, velocidade, estado_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![eid, captured_at, url, area, camada, bosque, ouro, banco, mf, vel, est_str],
+                )
+                .is_ok()
+            {
+                if let Some(ref p) = eid {
+                    st.last_snap_by_pid.insert(p.clone(), (conn.last_insert_rowid(), captured_at));
+                }
+            }
+        }
+
+        // Limpeza automática periódica a cada 6 horas em runtime
+        if captured_at - st.last_prune_at > 6 * 3_600_000 {
+            st.last_prune_at = captured_at;
+            let dbp = st.db_path.clone();
+            prune_database(conn, &dbp, false);
+        }
 
         // Alertas Telegram passivos (Equipamentos, Gemas Impecáveis/Perfeitas e Manutenção)
         if let Some(ref p) = eid {

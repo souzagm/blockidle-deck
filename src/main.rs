@@ -31,7 +31,7 @@ use wry::{
 };
 
 const HOOK_JS: &str = include_str!("../assets/hook.js");
-const APP_VERSION: &str = "v2.8.2";
+const APP_VERSION: &str = "v2.8.3";
 const TOPBAR_H: u32 = 44;
 const LEFT_W: u32 = 208;
 const RIGHT_W: u32 = 284;

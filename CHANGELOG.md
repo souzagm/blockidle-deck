@@ -2,6 +2,14 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.8.3] - 2026-12-05
+### Adicionado
+- **Gerenciamento Automático de Espaço no SQLite (`server.rs`):**
+  - Retenção automática de **7 dias** para `farm_events` e `combat_hits`, **48 horas** para `state_snapshots` (sempre preservando o snapshot mais recente de cada conta) e limpeza da tabela obsoleta `raw_packets`.
+  - **`dungeon_runs`, `players`, `bazar_prices` e `item_names` permanecem preservados para sempre.**
+  - Throttle inteligente de `state_snapshots` (atualiza a linha atual em tempo real no lugar e insere novo registro histórico apenas a cada **60 segundos** por conta).
+  - Compactação automática (`VACUUM` + `wal_checkpoint(TRUNCATE)`) na inicialização caso o banco ultrapasse `80 MB`, além de faxina periódica a cada **6 horas** em runtime (reduzindo bancos antigos de ~`2,8 GB` para `< 30 MB`).
+
 ## [v2.8.2] - 2026-12-05
 ### Adicionado
 - **Menção (`@ping`) no Discord para alertas importantes:** novo campo opcional no modal **🔔 Alertas** para informar seu ID de usuário do Discord (ou `@everyone`), marcando você automaticamente com notificação sonora em **Drops de Equipamentos/DG**, **Gemas Raras**, **Falhas de Run**, **Nota < S+**, **Bloqueios (sem chave/ouro)**, **Crash** e **Conta Offline**.
