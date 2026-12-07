@@ -2,6 +2,10 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.8.4] - 2026-12-07
+### Corrigido
+- Eliminado alerta duplicado ao dropar equipamentos/itens raros em Kuudra ou Catacumbas: quando `🎁 Drop na DG` (`cataPremio`) já avisa o item, o detector de inventário (`🗡️ EQUIPAMENTO / DROP RARO!`) silencia a repetição nos próximos 2 minutos para a mesma conta/item (mantendo avisos normais para drops fora de DG).
+
 ## [v2.8.3] - 2026-12-05
 ### Adicionado
 - **Gerenciamento Automático de Espaço no SQLite (`server.rs`):**

@@ -34,6 +34,7 @@ struct ProcessorState {
     last_maint_by_pid: HashMap<String, i64>,
     alerted_run_ids: HashSet<String>,
     last_run_err_by_key: HashMap<String, i64>,
+    recent_dg_drops: HashMap<String, i64>,
     last_snap_by_pid: HashMap<String, (i64, i64)>,
     last_prune_at: i64,
     db_path: PathBuf,
@@ -227,6 +228,7 @@ pub fn start_embedded_server(
             last_maint_by_pid: HashMap::new(),
             alerted_run_ids: HashSet::new(),
             last_run_err_by_key: HashMap::new(),
+            recent_dg_drops: HashMap::new(),
             last_snap_by_pid: HashMap::new(),
             last_prune_at: now_ms(),
             db_path: db_path.clone(),
@@ -635,6 +637,18 @@ fn ingest_packet(conn: &Connection, st: &mut ProcessorState, pkt: &Value) {
                         let old_qty = prev.get(item_id).copied().unwrap_or(0.0);
                         let diff = qty - old_qty;
                         if diff >= 1.0 {
+                            // Evita alerta duplicado quando o mesmo item acabou de ser avisado por 🎁 Drop na DG (cataPremio)
+                            let dg_k1 = format!("{}|{}", p, item_id);
+                            let dg_k2 = format!("{}|{}", disp_name, item_id);
+                            let recently_from_dg = st
+                                .recent_dg_drops
+                                .get(&dg_k1)
+                                .or_else(|| st.recent_dg_drops.get(&dg_k2))
+                                .map(|&t0| captured_at - t0 < 120_000)
+                                .unwrap_or(false);
+                            if recently_from_dg {
+                                continue;
+                            }
                             let pt = fmt_item_name(item_id, &st.names_cache);
                             if want_gems && is_high_gem(item_id) {
                                 crate::telegram::send_alert_async(
@@ -875,6 +889,7 @@ fn process_sse(conn: &Connection, st: &mut ProcessorState, data: &Value, capture
             // - Runs normais S+ sem drop relevante ficam silenciosas!
             let want_dg = st.tg_cfg.lock().map(|g| g.any_channel_enabled() && g.alert_dg).unwrap_or(false);
             if want_dg {
+                let mut relevant_ids: Vec<String> = Vec::new();
                 let relevant_drops: Vec<String> = merged
                     .iter()
                     .filter_map(|(k, v)| {
@@ -888,6 +903,7 @@ fn process_sse(conn: &Connection, st: &mut ProcessorState, data: &Value, capture
                             is_catacumba_relevant_drop(k)
                         };
                         if keep {
+                            relevant_ids.push(k.clone());
                             Some(format!("{}x {}", q as i64, fmt_item_name(k, &st.names_cache)))
                         } else {
                             None
@@ -895,6 +911,18 @@ fn process_sse(conn: &Connection, st: &mut ProcessorState, data: &Value, capture
                     })
                     .take(10)
                     .collect();
+
+                if !relevant_ids.is_empty() {
+                    if st.recent_dg_drops.len() > 200 {
+                        st.recent_dg_drops.retain(|_, &mut t0| captured_at - t0 < 120_000);
+                    }
+                    for item_id in &relevant_ids {
+                        if let Some(p_str) = pid {
+                            st.recent_dg_drops.insert(format!("{}|{}", p_str, item_id), captured_at);
+                        }
+                        st.recent_dg_drops.insert(format!("{}|{}", acct_label, item_id), captured_at);
+                    }
+                }
 
                 let is_fail = ok == 0;
                 let is_bad_grade = is_nota_below_s_plus(nota);
