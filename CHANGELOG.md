@@ -2,6 +2,10 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.8.5] - 2026-12-08
+### Corrigido
+- **Filtro de drops das Catacumbas:** removida `Essência de Morto-Vivo` (`essence_undead`), chaves (`chave_*`) e ouro dos alertas (pois caem sempre/comumente), disparando alerta para **todo o restante** que dropar no baú (outras essências raras, armas, armaduras, livros, núcleos, etc.).
+
 ## [v2.8.4] - 2026-12-07
 ### Corrigido
 - Eliminado alerta duplicado ao dropar equipamentos/itens raros em Kuudra ou Catacumbas: quando `🎁 Drop na DG` (`cataPremio`) já avisa o item, o detector de inventário (`🗡️ EQUIPAMENTO / DROP RARO!`) silencia a repetição nos próximos 2 minutos para a mesma conta/item (mantendo avisos normais para drops fora de DG).

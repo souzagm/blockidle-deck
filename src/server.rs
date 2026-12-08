@@ -81,7 +81,21 @@ fn is_kuudra_relevant_drop(id: &str) -> bool {
 }
 
 fn is_catacumba_relevant_drop(id: &str) -> bool {
-    is_essence(id) || is_equipment_or_rare(id)
+    let l = id.to_lowercase();
+    // Ignora o que sempre vem ou volta comum nas Catacumbas: Essência de Morto-Vivo, Chaves e Ouro
+    if l == "essence_undead"
+        || l == "essencia_morto_vivo"
+        || (l.contains("essenc") && (l.contains("undead") || l.contains("morto")))
+        || l.contains("chave")
+        || l.contains("key")
+        || l == "ouro"
+        || l == "gold"
+        || l == "coins"
+    {
+        return false;
+    }
+    // Qualquer outro drop das Catacumbas (outras essências raras, armas, armaduras, livros, núcleos, etc.) gera alerta!
+    true
 }
 
 fn is_nota_below_s_plus(nota: Option<&str>) -> bool {
