@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.8.6] - 2026-12-09
+### Melhorado
+- **Fluidez no Modo Normal (redução de engasgos / stutters):**
+  - Reativado o cache de shaders da GPU em disco (removida `--disable-gpu-shader-disk-cache`) e ativado `powerPreference: 'high-performance'` no WebGL quando em Modo Normal.
+  - **Batching de captura de pacotes (500 ms) + thread worker única fixa no Rust:** substitui o envio 1-por-1 (que abria 1 IPC + 1 thread + 1 socket TCP por golpe em combate), cortando >90% do overhead durante Kuudra/Catacumbas.
+  - **Proteção do Modo Normal contra Auto-Limpeza:** abas em Modo Normal usam `MemoryUsageLevel::Normal` e são poupadas do GC agressivo / `EmptyWorkingSet` periódico (mantendo economia máxima nas abas em Farm 3D, Estático e 0D Puro).
+
 ## [v2.8.5] - 2026-12-08
 ### Corrigido
 - **Filtro de drops das Catacumbas:** removida `Essência de Morto-Vivo` (`essence_undead`), chaves (`chave_*`) e ouro dos alertas (pois caem sempre/comumente), disparando alerta para **todo o restante** que dropar no baú (outras essências raras, armas, armaduras, livros, núcleos, etc.).

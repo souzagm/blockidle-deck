@@ -31,7 +31,7 @@ use wry::{
 };
 
 const HOOK_JS: &str = include_str!("../assets/hook.js");
-const APP_VERSION: &str = "v2.8.5";
+const APP_VERSION: &str = "v2.8.6";
 const TOPBAR_H: u32 = 44;
 const LEFT_W: u32 = 208;
 const RIGHT_W: u32 = 284;
@@ -54,7 +54,6 @@ const UNIFIED_BROWSER_ARGS: &str = concat!(
     "--disable-background-networking ",
     "--disable-component-update ",
     "--disable-sync ",
-    "--disable-gpu-shader-disk-cache ",
     "--no-first-run"
 );
 
@@ -312,23 +311,35 @@ fn save_accounts(cfg_dir: &PathBuf, list: &[Account]) {
     }
 }
 
-fn post_ingest_async(packet: Value, account_name: String) {
-    std::thread::spawn(move || {
-        let body_val = json!({
-            "packets": [packet],
-            "accountName": account_name
+fn post_ingest_batch_async(packets: Vec<Value>, account_name: String) {
+    use std::sync::{mpsc, OnceLock};
+    static TX: OnceLock<mpsc::Sender<(Vec<Value>, String)>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<(Vec<Value>, String)>();
+        std::thread::spawn(move || {
+            for (pkts, acct) in receiver {
+                if pkts.is_empty() {
+                    continue;
+                }
+                let body_val = json!({
+                    "packets": pkts,
+                    "accountName": acct
+                });
+                let body = body_val.to_string();
+                if let Ok(mut stream) = TcpStream::connect("127.0.0.1:8765") {
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                    let req = format!(
+                        "POST /ingest HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(req.as_bytes());
+                }
+            }
         });
-        let body = body_val.to_string();
-        if let Ok(mut stream) = TcpStream::connect("127.0.0.1:8765") {
-            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-            let req = format!(
-                "POST /ingest HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(req.as_bytes());
-        }
+        sender
     });
+    let _ = tx.send((packets, account_name));
 }
 
 // ---------- TELEMETRIA WIN32 NATIVA (RAM Private/WorkingSet + % CPU por PID) ----------
@@ -787,7 +798,7 @@ fn build_game_init_script(perf: EffectivePerf, capture_analyst: bool, account_na
       const a = Object.assign({{}}, attrs || {{}}, {{
         antialias: false,
         preserveDrawingBuffer: cfg.staticMode ? true : false,
-        powerPreference: 'low-power',
+        powerPreference: cfg.normalPlay ? 'high-performance' : 'low-power',
         stencil: false
       }});
       const ctx = origGetCtx.call(this, type, a);
@@ -974,17 +985,32 @@ fn build_game_init_script(perf: EffectivePerf, capture_analyst: bool, account_na
             r#"
 (() => {{
   const ACCOUNT_NAME = {acct:?};
+  let batch = [];
+  let flushTimer = null;
+  function flush() {{
+    flushTimer = null;
+    if (!batch.length) return;
+    const out = batch;
+    batch = [];
+    try {{
+      window.ipc.postMessage(JSON.stringify({{
+        cmd: 'ingest_batch',
+        accountName: ACCOUNT_NAME,
+        packets: out
+      }}));
+    }} catch {{}}
+  }}
   window.addEventListener('message', (ev) => {{
     if (ev.source !== window || !ev.data || ev.data.source !== 'blockidle-analyst-hook') return;
     const pkt = ev.data.packet || ev.data.payload;
     if (!pkt) return;
-    try {{
-      window.ipc.postMessage(JSON.stringify({{
-        cmd: 'ingest',
-        accountName: ACCOUNT_NAME,
-        packet: pkt
-      }}));
-    }} catch {{}}
+    batch.push(pkt);
+    if (batch.length >= 25) {{
+      if (flushTimer) {{ clearTimeout(flushTimer); flushTimer = null; }}
+      flush();
+    }} else if (!flushTimer) {{
+      flushTimer = setTimeout(flush, 500);
+    }}
   }});
 }})();
 "#,
@@ -1156,7 +1182,7 @@ fn main() {
             .build_as_child(window)
             .expect("Falha ao criar WebView da conta");
 
-        let _ = view.set_memory_usage_level(MemoryUsageLevel::Low);
+        let _ = view.set_memory_usage_level(if perf.normal_play { MemoryUsageLevel::Normal } else { MemoryUsageLevel::Low });
         let _ = view.set_is_muted(perf.muted);
         let _ = view.zoom((perf.zoom_pct as f64) / 100.0);
         let pf_proxy = proxy.clone();
@@ -1216,6 +1242,7 @@ fn main() {
                 );
                 let _ = t.view.evaluate_script(&js);
                 // EcoQoS (Modo de Eficiência do Windows 11) automático em abas econômicas/bandeja
+                let _ = t.view.set_memory_usage_level(if ep.normal_play { MemoryUsageLevel::Normal } else { MemoryUsageLevel::Low });
                 if let Some(pid) = t.renderer_pid {
                     let eco = !ep.normal_play && (ep.static_mode || ep.zero_d_pure || app_hidden);
                     set_process_eco_qos(pid, eco);
@@ -1543,14 +1570,29 @@ fn main() {
                     last_auto_trim = Instant::now();
                     do_trim = true;
                     for t in &game_tabs {
-                        let _ = t.view.collect_garbage_cdp();
-                        let _ = t.view.evaluate_script("window.__deckLightGC && window.__deckLightGC();");
-                        let _ = t.view.set_memory_usage_level(MemoryUsageLevel::Low);
+                        let is_norm = accounts
+                            .iter()
+                            .find(|a| a.id == t.id)
+                            .map(|a| effective_perf(&cfg, a, t.id == active_tab_id, app_hidden).normal_play)
+                            .unwrap_or(false);
+                        // Protege abas em Modo Normal contra engasgos de GC/Trim automático!
+                        if !is_norm {
+                            let _ = t.view.collect_garbage_cdp();
+                            let _ = t.view.evaluate_script("window.__deckLightGC && window.__deckLightGC();");
+                            let _ = t.view.set_memory_usage_level(MemoryUsageLevel::Low);
+                        }
                     }
                 }
                 let infos = shell_view.get_process_infos();
                 let dpid = dash_view.as_ref().and_then(|(_, p)| *p);
-                last_telem = monitor.collect(&infos, shell_renderer_pid, dpid, &mut game_tabs, do_trim);
+                let any_normal_active = game_tabs.iter().any(|t| {
+                    accounts
+                        .iter()
+                        .find(|a| a.id == t.id)
+                        .map(|a| effective_perf(&cfg, a, t.id == active_tab_id, app_hidden).normal_play)
+                        .unwrap_or(false)
+                });
+                last_telem = monitor.collect(&infos, shell_renderer_pid, dpid, &mut game_tabs, do_trim && !any_normal_active);
 
                 // Watchdog de conta parada / desconectada (> 3 min sem pacotes)
                 let want_off = tg_cfg.lock().map(|g| g.any_channel_enabled() && g.alert_offline).unwrap_or(false);
@@ -1613,13 +1655,25 @@ fn main() {
             }
             Event::UserEvent(UserEvent::IpcFromGame { tab_id, msg }) => {
                 if let Ok(v) = serde_json::from_str::<Value>(&msg) {
-                    if v.get("cmd").and_then(|x| x.as_str()) == Some("ingest") {
+                    let cmd = v.get("cmd").and_then(|x| x.as_str()).unwrap_or("");
+                    if cmd == "ingest_batch" {
+                        let acct = v.get("accountName").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        if let Some(arr) = v.get("packets").and_then(|x| x.as_array()) {
+                            let pkts: Vec<Value> = arr.clone();
+                            if !pkts.is_empty() {
+                                pkt_count += pkts.len() as u64;
+                                last_pkt_by_tab.insert(tab_id.clone(), Instant::now());
+                                offline_alerted.remove(&tab_id);
+                                post_ingest_batch_async(pkts, acct);
+                            }
+                        }
+                    } else if cmd == "ingest" {
                         let acct = v.get("accountName").and_then(|x| x.as_str()).unwrap_or("").to_string();
                         if let Some(pkt) = v.get("packet").cloned() {
                             pkt_count += 1;
                             last_pkt_by_tab.insert(tab_id.clone(), Instant::now());
                             offline_alerted.remove(&tab_id);
-                            post_ingest_async(pkt, acct);
+                            post_ingest_batch_async(vec![pkt], acct);
                         }
                     }
                 }
