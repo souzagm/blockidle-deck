@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.9.0] - 2026-12-10
+### Adicionado
+- **Tempo Restante do Combustível da Broca no Dashboard:** cálculo real da taxa de consumo (`/min`) nas últimas 24h em `mina`, exibindo duração estimada (`~1h 32m`, etc.) do tanque atual + Barris de Óleo / Biocombustível na mochila.
+### Corrigido
+- **Alerta de Broca Baixa (`server.rs`):** corrigido para ler `estado.broca.comb` corretamente.
+- **Limpeza dos Setores de Farm (`resolve_owner`):** removidos vazamentos de minions/itens fora do lugar em **Campos de Magma / Crystal Hollows** (`Creme de Magma`, `Linha`, `Carne Podre`, `Olho de Aranha`, `Pedregulho`), **Catacumbas**, **Ruínas**, **Masmorra**, **Minas** e **Floresta** (redirecionados para `Ilha (Passivo)`).
+
 ## [v2.8.6] - 2026-12-09
 ### Melhorado
 - **Fluidez no Modo Normal (redução de engasgos / stutters):**

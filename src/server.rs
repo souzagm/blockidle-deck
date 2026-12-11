@@ -682,7 +682,11 @@ fn ingest_packet(conn: &Connection, st: &mut ProcessorState, pkt: &Value) {
                 if want_maint {
                     let last_m = st.last_maint_by_pid.get(p).copied().unwrap_or(0);
                     if captured_at - last_m > 30 * 60_000 {
-                        let fuel = estado.get("combustivelBroca").and_then(|v| v.as_f64())
+                        let fuel = estado
+                            .get("broca")
+                            .and_then(|b| b.get("comb"))
+                            .and_then(|v| v.as_f64())
+                            .or_else(|| estado.get("combustivelBroca").and_then(|v| v.as_f64()))
                             .or_else(|| estado.get("brocaFuel").and_then(|v| v.as_f64()));
                         if let Some(f) = fuel {
                             if f > 0.0 && f < 1500.0 {
@@ -1178,16 +1182,63 @@ fn handle_current(conn: &Connection, query: &HashMap<String, String>) -> Value {
         }));
     }
 
-    // Fuel
-    let fuel = if let Some(broca) = e.get("broca") {
+    // Fuel (com taxa real de consumo/min e tempo restante do tanque + mochila)
+    let fuel = if let Some(broca) = e.get("broca").filter(|b| b.is_object()) {
         let tc = broca.get("comb").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let tcap = broca.get("cap").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let m_oil = e.get("inventario").and_then(|i| i.get("oil_barrel")).and_then(|v| v.as_f64()).unwrap_or(0.0);
         let m_bio = e.get("inventario").and_then(|i| i.get("biofuel")).and_then(|v| v.as_f64()).unwrap_or(0.0);
         let m_fuel = m_oil * 10000.0 + m_bio * 3000.0;
+        let tot_fuel = tc + m_fuel;
+
+        let since_24h = now_ms() - 24 * 3_600_000;
+        let mut tot_df = 0.0_f64;
+        let mut tot_dt_s = 0.0_f64;
+        let mut prev_f: Option<(i64, f64)> = None;
+        if let Ok(mut st) = conn.prepare(
+            "SELECT captured_at, CAST(json_extract(estado_json, '$.broca.comb') AS REAL)
+             FROM state_snapshots
+             WHERE player_id = ?1 AND area = 'mina' AND captured_at >= ?2
+               AND json_extract(estado_json, '$.broca.comb') IS NOT NULL
+             ORDER BY id ASC",
+        ) {
+            if let Ok(rows) = st.query_map(params![pid, since_24h], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+            }) {
+                for (ts, fval) in rows.flatten() {
+                    if let Some((pts, pf)) = prev_f {
+                        let dt = ts - pts;
+                        if dt > 0 && dt <= 600_000 && fval < pf {
+                            tot_df += pf - fval;
+                            tot_dt_s += (dt as f64) / 1000.0;
+                        }
+                    }
+                    prev_f = Some((ts, fval));
+                }
+            }
+        }
+
+        let (burn_per_min, tank_hours_left, total_hours_left) = if tot_dt_s >= 30.0 && tot_df > 0.0 {
+            let bpm = tot_df / (tot_dt_s / 60.0);
+            let bph = bpm * 60.0;
+            (
+                json!((bpm * 10.0).round() / 10.0),
+                json!(((tc / bph) * 100.0).round() / 100.0),
+                json!(((tot_fuel / bph) * 100.0).round() / 100.0),
+            )
+        } else {
+            (Value::Null, Value::Null, Value::Null)
+        };
+
         json!({
-            "tankCurrent": tc, "tankCap": tcap, "mochilaOil": m_oil, "mochilaBio": m_bio,
-            "totalFuel": tc + m_fuel, "burnPerMin": Value::Null, "totalHoursLeft": Value::Null
+            "tankCurrent": tc,
+            "tankCap": tcap,
+            "mochilaOil": m_oil,
+            "mochilaBio": m_bio,
+            "totalFuel": tot_fuel,
+            "burnPerMin": burn_per_min,
+            "tankHoursLeft": tank_hours_left,
+            "totalHoursLeft": total_hours_left
         })
     } else {
         Value::Null
@@ -1493,8 +1544,39 @@ fn resolve_owner(col_id: &str, cur_area: &str, cur_camada: &str) -> (String, Str
     if logs.contains(&col_id) && cur_area != "floresta" && cur_area != "bosque" && cur_area != "ilha" {
         return ("ilha".into(), "".into(), "ilha".into(), true);
     }
-    let mine_only = ["cobblestone", "raw_iron", "raw_gold", "diamond", "emerald", "lapis_lazuli", "redstone", "mithril", "titanium", "hard_stone", "ice", "glowstone_dust"];
+    let fishing = ["raw_fish", "cod", "salmon", "pufferfish", "tropical_fish", "clownfish", "prismarine_shard", "prismarine_crystals", "ink_sac", "lily_pad", "sponge", "clay_ball"];
+    if fishing.contains(&col_id) && cur_area != "lago" && cur_area != "pesca" && cur_area != "ilha" {
+        return ("ilha".into(), "".into(), "ilha".into(), true);
+    }
+    let mine_only = ["cobblestone", "raw_iron", "raw_gold", "diamond", "emerald", "lapis_lazuli", "redstone", "mithril", "titanium", "hard_stone", "ice", "glowstone_dust", "obsidian", "quartz", "gravel", "sand", "end_stone"];
     if mine_only.contains(&col_id) && cur_area != "mina" && cur_area != "nether" && cur_area != "ilha" {
+        return ("ilha".into(), "".into(), "ilha".into(), true);
+    }
+    let mob_drops = ["magma_cream", "blaze_rod", "string", "spider_eye", "rotten_flesh", "bone", "gunpowder", "ender_pearl", "slime_ball", "ghast_tear"];
+    // Nas Minas (qualquer camada): drops de mob vêm de Minions da Ilha
+    if cur_area == "mina" && mob_drops.contains(&col_id) {
+        return ("ilha".into(), "".into(), "ilha".into(), true);
+    }
+    // Em Crystal Hollows (Campos de Magma, Selva, Precursor, etc.): cobblestone vem de Minion (lá se quebra hard_stone)
+    if cur_area == "mina" && cur_camada.starts_with("cristais_") && col_id == "cobblestone" {
+        return ("ilha".into(), "".into(), "ilha".into(), true);
+    }
+    // Em Catacumbas / Kuudra: coleções comuns vêm de Minions ou transição de mapa (lucro de DG fica na aba Catacumbas & Kuudra)
+    if cur_area == "catacumba" && (mob_drops.contains(&col_id) || col_id == "coal") {
+        return ("ilha".into(), "".into(), "ilha".into(), true);
+    }
+    // Em Masmorra: itens do Nether/Minions (magma, blaze, carvão, ghast) não pertencem à Masmorra
+    let non_masmorra = ["magma_cream", "blaze_rod", "coal", "ghast_tear"];
+    if cur_area == "masmorra" && non_masmorra.contains(&col_id) {
+        return ("ilha".into(), "".into(), "ilha".into(), true);
+    }
+    // Em Ruínas (Lobos): drops de outros mobs e carvão vêm de Minions da Ilha
+    let non_ruinas = ["magma_cream", "blaze_rod", "coal", "string", "spider_eye", "rotten_flesh", "gunpowder", "ender_pearl", "slime_ball", "ghast_tear"];
+    if cur_area == "ruinas" && non_ruinas.contains(&col_id) {
+        return ("ilha".into(), "".into(), "ilha".into(), true);
+    }
+    // Em Floresta/Bosque: drops de mob e carvão vêm de Minions
+    if (cur_area == "floresta" || cur_area == "bosque") && (mob_drops.contains(&col_id) || col_id == "coal") {
         return ("ilha".into(), "".into(), "ilha".into(), true);
     }
     let non_tumba = ["string", "spider_eye", "rotten_flesh", "gunpowder", "ender_pearl", "slime_ball"];

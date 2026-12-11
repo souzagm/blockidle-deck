@@ -748,16 +748,29 @@
         document.getElementById('curStats').textContent = `MF ${cur.magicFind ?? '—'} • Vel ${cur.velocidade ?? '—'}`;
         if (cur.fuel) {
           const f = cur.fuel;
-          const horasTxt = f.totalHoursLeft != null ? `~${f.totalHoursLeft}h` : fmtCompact(f.totalFuel);
-          document.getElementById('curFuel').textContent = horasTxt;
+          const fmtHrs = (h) => {
+            if (h == null || !isFinite(h) || h < 0) return null;
+            const totMin = Math.round(h * 60);
+            if (totMin < 60) return `~${totMin} min`;
+            const hh = Math.floor(totMin / 60);
+            const mm = totMin % 60;
+            return mm > 0 ? `~${hh}h ${String(mm).padStart(2, '0')}m` : `~${hh}h`;
+          };
+          const totalDur = fmtHrs(f.totalHoursLeft);
+          const tankDur = fmtHrs(f.tankHoursLeft);
+          document.getElementById('curFuel').textContent = totalDur || fmtCompact(f.totalFuel);
           const parts = [];
           if (f.mochilaOil) parts.push(`${f.mochilaOil} Barril`);
           if (f.mochilaBio) parts.push(`${f.mochilaBio} Bio`);
           const burnTxt = f.burnPerMin ? ` • ${f.burnPerMin}/min` : '';
+          const tankDurTxt = (tankDur && parts.length) ? ` (${tankDur})` : '';
           document.getElementById('curFuelSub').textContent =
-            `Tanque ${fmtCompact(f.tankCurrent)}/${fmtCompact(f.tankCap)}` +
+            `Tanque ${fmtCompact(f.tankCurrent)}/${fmtCompact(f.tankCap)}${tankDurTxt}` +
             (parts.length ? ` • ${parts.join(' + ')}` : '') +
             burnTxt;
+        } else {
+          document.getElementById('curFuel').textContent = '—';
+          document.getElementById('curFuelSub').textContent = 'Sem broca equipada';
         }
         if (cur.kuudraKeys) renderKuudraKeys(cur.kuudraKeys);
         renderEquipAndForja(cur);
