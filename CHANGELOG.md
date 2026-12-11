@@ -2,6 +2,10 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.9.1] - 2026-12-11
+### Corrigido
+- **Alerta de Combustível da Broca (`server.rs`):** agora só dispara quando o tanque estiver abaixo de `1.500` **e não houver nenhum combustível de reposição** (`oil_barrel`, `biofuel` ou `volta`) no inventário para reabastecimento automático.
+
 ## [v2.9.0] - 2026-12-10
 ### Adicionado
 - **Tempo Restante do Combustível da Broca no Dashboard:** cálculo real da taxa de consumo (`/min`) nas últimas 24h em `mina`, exibindo duração estimada (`~1h 32m`, etc.) do tanque atual + Barris de Óleo / Biocombustível na mochila.

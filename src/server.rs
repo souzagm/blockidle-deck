@@ -688,12 +688,24 @@ fn ingest_packet(conn: &Connection, st: &mut ProcessorState, pkt: &Value) {
                             .and_then(|v| v.as_f64())
                             .or_else(|| estado.get("combustivelBroca").and_then(|v| v.as_f64()))
                             .or_else(|| estado.get("brocaFuel").and_then(|v| v.as_f64()));
+                        let inv_refills: f64 = estado
+                            .get("inventario")
+                            .and_then(|i| i.as_object())
+                            .map(|inv| {
+                                inv.get("oil_barrel").and_then(|v| v.as_f64()).unwrap_or(0.0)
+                                    + inv.get("biofuel").and_then(|v| v.as_f64()).unwrap_or(0.0)
+                                    + inv.get("volta").and_then(|v| v.as_f64()).unwrap_or(0.0)
+                            })
+                            .unwrap_or(0.0);
                         if let Some(f) = fuel {
-                            if f > 0.0 && f < 1500.0 {
+                            if f > 0.0 && f < 1500.0 && inv_refills <= 0.0 {
                                 st.last_maint_by_pid.insert(p.clone(), captured_at);
                                 crate::telegram::send_alert_async(
                                     &st.tg_cfg,
-                                    format!("⛽ Combustível da Broca baixo!\nConta: {}\nRestante: {:.0}", disp_name, f),
+                                    format!(
+                                        "⛽ Combustível da Broca acabando!\nConta: {}\nRestante: {:.0} (sem Barril de Óleo ou Biocombustível no inventário para repor)",
+                                        disp_name, f
+                                    ),
                                 );
                             }
                         }
