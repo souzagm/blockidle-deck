@@ -682,8 +682,8 @@ fn ingest_packet(conn: &Connection, st: &mut ProcessorState, pkt: &Value) {
                 if want_maint {
                     let last_m = st.last_maint_by_pid.get(p).copied().unwrap_or(0);
                     if captured_at - last_m > 30 * 60_000 {
-                        let fuel = estado
-                            .get("broca")
+                        let broca_obj = estado.get("broca").filter(|b| b.is_object());
+                        let fuel = broca_obj
                             .and_then(|b| b.get("comb"))
                             .and_then(|v| v.as_f64())
                             .or_else(|| estado.get("combustivelBroca").and_then(|v| v.as_f64()))
@@ -697,15 +697,36 @@ fn ingest_packet(conn: &Connection, st: &mut ProcessorState, pkt: &Value) {
                                     + inv.get("volta").and_then(|v| v.as_f64()).unwrap_or(0.0)
                             })
                             .unwrap_or(0.0);
-                        if let Some(f) = fuel {
-                            if f > 0.0 && f < 1500.0 && inv_refills <= 0.0 {
+
+                        let pic_atual = estado.get("picareta").and_then(|v| v.as_str()).unwrap_or("");
+                        let using_drill = broca_obj.is_some() || pic_atual.to_lowercase().contains("drill");
+                        let owns_drill = cur_stock.keys().any(|k| k.to_lowercase().contains("drill"));
+                        let in_mina = area == Some("mina");
+
+                        if in_mina && !using_drill && owns_drill {
+                            // O jogo desequipou a broca por falta de combustível e caiu para picareta comum!
+                            st.last_maint_by_pid.insert(p.clone(), captured_at);
+                            let pic_pt = fmt_item_name(pic_atual, &st.names_cache);
+                            crate::telegram::send_alert_rich_async(
+                                &st.tg_cfg,
+                                "🚨 Broca sem combustível — Usando picareta comum!".into(),
+                                format!(
+                                    "Conta: {}\nFerramenta atual: {}\nA broca ficou sem combustível e foi substituída pela picareta!",
+                                    disp_name, pic_pt
+                                ),
+                                0xEF4444,
+                            );
+                        } else if let Some(f) = fuel {
+                            if f <= 1500.0 && inv_refills <= 0.0 {
                                 st.last_maint_by_pid.insert(p.clone(), captured_at);
-                                crate::telegram::send_alert_async(
+                                crate::telegram::send_alert_rich_async(
                                     &st.tg_cfg,
+                                    "⚠️⛽ Combustível da Broca acabando!".into(),
                                     format!(
-                                        "⛽ Combustível da Broca acabando!\nConta: {}\nRestante: {:.0} (sem Barril de Óleo ou Biocombustível no inventário para repor)",
+                                        "Conta: {}\nRestante: {:.0} (sem Barril de Óleo ou Biocombustível no inventário para repor)",
                                         disp_name, f
                                     ),
+                                    0xF59E0B,
                                 );
                             }
                         }

@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis do **BlockIdle Deck (Rust Edition)** são documentadas aqui.
 
+## [v2.9.2] - 2026-12-18
+### Corrigido
+- **Alerta de Broca sem combustível / Fallback para Picareta (`server.rs`):**
+  - Detecta quando o jogo desequipa a broca por falta de combustível (`broca == null` e ferramenta cai para picareta comum enquanto a conta possui uma broca e está na `mina`), disparando alerta imediato **`🚨 Broca sem combustível — Usando picareta comum!`** com ping no Discord.
+  - Alerta de tanque baixo alterado para `f <= 1500.0` (incluindo `0`) e com ping no Discord (`⚠️⛽`).
+
 ## [v2.9.1] - 2026-12-11
 ### Corrigido
 - **Alerta de Combustível da Broca (`server.rs`):** agora só dispara quando o tanque estiver abaixo de `1.500` **e não houver nenhum combustível de reposição** (`oil_barrel`, `biofuel` ou `volta`) no inventário para reabastecimento automático.
